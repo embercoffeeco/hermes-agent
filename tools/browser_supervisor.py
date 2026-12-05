@@ -54,6 +54,29 @@ def _redact_cdp_error_text(exc: object) -> str:
         return "<error redacted>"
 
 
+def _cdp_endpoint_reachable(cdp_url: str, *, timeout: float = 0.5) -> Optional[bool]:
+    """True when ``cdp_url``'s TCP endpoint accepts a connection, False when it refuses one,
+    None when it cannot be probed. Only loopback endpoints are probed: a local Chromium that
+    exits leaves a refused port behind, while a remote (Browserbase) endpoint must not cost a
+    network round-trip on every reconnect, so it stays unprobed and keeps the retry budget."""
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(cdp_url)
+        host = parts.hostname
+        if not host or host not in ("127.0.0.1", "::1", "localhost"):
+            return None
+        port = parts.port or (443 if parts.scheme in ("wss", "https") else 80)
+        import socket
+
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+    except Exception:
+        return None
+
+
 class _LoopUnavailable(RuntimeError):
     """The supervisor loop refused new work (closed / shutting down)."""
 
@@ -458,6 +481,19 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             with contextlib.suppress(Exception):
                 await ws.close()
 
+    def _endpoint_gone(self) -> bool:
+        """True when the browser behind ``self.cdp_url`` has gone away for good: its TCP endpoint
+        refuses connections. Scheduled jobs land here when the job's Chromium exits while the
+        supervisor is still attached; retrying a dead port five times only buries real errors, so
+        the loop stops quietly instead. Unprobeable URLs keep the old retry behaviour."""
+        return _cdp_endpoint_reachable(self.cdp_url) is False
+
+    def _stop_quietly(self, why: str) -> None:
+        """Leave the registry and end the loop without a warning: the endpoint is gone, not broken."""
+        logger.debug("CDP supervisor %s: %s; not reconnecting", self.task_id, why)
+        if SUPERVISOR_REGISTRY.get(self.task_id) is self:
+            SUPERVISOR_REGISTRY._pop(self.task_id)
+
     def _reconnect_budget_spent(self, failures: int, e: BaseException) -> bool:
         """True once ``failures`` consecutive post-attach reconnects failed: log ONE final line
         and drop this supervisor from the registry so a dead endpoint (its Chrome exited with
@@ -486,6 +522,9 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             except Exception as e:
                 if self._fail_start(e):
                     return
+                if self._endpoint_gone():
+                    self._stop_quietly("CDP endpoint is gone")
+                    return
                 reconnect_failures += 1
                 if self._reconnect_budget_spent(reconnect_failures, e):
                     return
@@ -512,6 +551,9 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
             except BaseException as e:
                 if self._fail_start(e):
                     raise
+                if self._endpoint_gone():
+                    self._stop_quietly("browser session ended")
+                    return
                 reconnect_failures += 1
                 if self._reconnect_budget_spent(reconnect_failures, e):
                     return
@@ -536,6 +578,9 @@ class CDPSupervisor(DialogSupervisionMixin, FrameTrackingMixin):
                 self._pending_calls.clear()
 
             if self._stop_requested:
+                return
+            if self._endpoint_gone():
+                self._stop_quietly("browser session ended")
                 return
             logger.debug("CDP supervisor %s: reconnecting in %.1fs...", self.task_id, backoff)
             await asyncio.sleep(backoff)
