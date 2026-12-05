@@ -33,6 +33,9 @@ logger = logging.getLogger("cron.scheduler")
 # schedule's own next occurrence.
 RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 900, 1800)
 
+# The openai SDK's APIConnectionError message (any OpenAI-compatible provider), as relayed by a failed agent result.
+CONNECTION_ERROR_TEXT = "Connection error."
+
 # Persisted on the job while a retry cycle is active: {"attempt": <1-based count of
 # retries already scheduled>, "at": <ISO instant of the pending retry>, "expr": <the cron
 # expression it was planned under>}. Cleared by any run
@@ -78,7 +81,9 @@ def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
         return False
     from cron.scheduler_preflight import _is_transient_provider_resolve_error
 
-    return _is_transient_provider_resolve_error(exc)
+    # The agent loop exhausts its own retries on an SDK APIConnectionError and reports only its
+    # text; the scheduler re-raises that as a bare RuntimeError with no cause chain to walk.
+    return _is_transient_provider_resolve_error(exc) or str(exc).strip() == CONNECTION_ERROR_TEXT
 
 
 def _ladder_applies(job: dict[str, Any]) -> bool:
