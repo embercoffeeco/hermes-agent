@@ -2515,6 +2515,7 @@ def mark_job_run(
     storage_busy: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
+    daily_retry: bool = False,
     recover_consumed_fire: bool = False,
     silent: bool = False,
 ) -> bool:
@@ -2563,10 +2564,11 @@ def mark_job_run(
         else:
             _advance_after_run(job, now, ladder_rung=ladder_rung)
         from cron import quota_hold
-        from cron.unreachable_retry import clear_state, plan_retry
+        from cron.unreachable_retry import clear_state, plan_daily_retry, plan_retry
 
+        ladder_parked = False
         if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
-            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
+            ladder_parked = plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
@@ -2574,6 +2576,12 @@ def mark_job_run(
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
+        # A once-a-day job has no next occurrence for a day: one 60-second re-run saves the day.
+        # The ladder and a quota hold both park a later instant and take precedence.
+        if (daily_retry and not success and not ladder_parked
+                and not (quota_hold_seconds and not is_terminal_job(job))
+                and not is_terminal_job(job)):
+            plan_daily_retry(job)
         # A run rewrites all jobs, including legacy failure stamps on idle siblings.
         for stored_job in jobs:
             jobs_error_text.scrub_retained_stamps(stored_job)
