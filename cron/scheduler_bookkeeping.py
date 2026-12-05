@@ -70,6 +70,12 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         # Never-reached-the-model failure: schedule the Cowork-style bounded re-run
         # (cron/unreachable_retry.py) inside the same fenced store write.
         mark_kwargs["model_unreachable"] = True
+    if not d.success and not mark_kwargs.get("model_unreachable"):
+        from cron.unreachable_retry import daily_retry_applies
+        if daily_retry_applies(job):
+            # A once-a-day job has no later occurrence today: one 60-second re-run instead of
+            # losing the day (cron/unreachable_retry.py, DAILY_STATE_KEY).
+            mark_kwargs["daily_retry"] = True
     from cron.unreachable_retry import is_retry_run
     if is_retry_run(job):
         # A re-run of an occurrence that already counted: must not spend another repeat slot.
@@ -115,8 +121,18 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     from functools import partial
     from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
+    finish_kwargs: dict = {}
+    if not recovered and mark_kwargs.get("daily_retry"):
+        # The store write above armed the once-a-day re-run; say so on the failed row so the
+        # occurrence does not read as lost (cron/executions.py, retry_at).
+        from cron.jobs import get_job
+        from cron.unreachable_retry import pending_daily_retry_at
+        armed = get_job(job["id"])
+        if armed is not None:
+            finish_kwargs["retry_at"] = pending_daily_retry_at(armed)
     finished = finish(
-        execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome)
+        execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome,
+        **finish_kwargs)
     if recovered and finished is None:
         current = get_execution(execution_id)
         # A live foreign firer still owns this row. Keep its only recovery link until settlement.

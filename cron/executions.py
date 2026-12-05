@@ -99,6 +99,9 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
     add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
+    # The instant a failed run's automatic re-run is parked at (once-a-day net,
+    # cron/unreachable_retry.py): the row says the occurrence is not lost yet.
+    add_column_if_missing(conn, "executions", "retry_at", "retry_at TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
@@ -347,8 +350,13 @@ def mark_execution_running(execution_id: str) -> Optional[dict[str, Any]]:
 def finish_execution(
     execution_id: str, *, success: bool, error: Optional[str] = None,
     delivery_outcome: Optional[str] = None, cancelled: bool = False,
+    retry_at: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Write a terminal result once; terminal attempts cannot be rewritten.
+
+    ``retry_at`` records that this failed occurrence already has an automatic re-run parked at
+    that instant (once-a-day net, ``cron/unreachable_retry.py``): the ledger says the occurrence
+    is not lost yet, and the re-run itself writes its own row when it fires.
 
     Only the owning process may finish its attempt; receipt recovery for a departed owner
     settles through ``recover_receipted_execution``.
@@ -365,10 +373,11 @@ def finish_execution(
         cur = conn.execute(
             """UPDATE executions
                SET status=?, finished_at=?, error=?, handoff_pending=0,
-                   handoff_started_at=NULL, delivery_outcome=?
+                   handoff_started_at=NULL, delivery_outcome=?, retry_at=?
                WHERE id=? AND status IN ('claimed','running')
                  AND process_id=? AND pid=?""",
-            (status, now, detail, delivery_outcome, execution_id, *owner),
+            (status, now, detail, delivery_outcome,
+             (str(retry_at) if retry_at else None), execution_id, *owner),
         )
         if cur.rowcount != 1:
             return None

@@ -3037,13 +3037,14 @@ def _save_compose_deliver(
         output_file=output_file, agent_declared=d.agent_declared)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
-    if d.should_deliver and not d.success and job.get("_model_unreachable"):
-        # The model was never reached and a bounded automatic re-run will be scheduled
-        # (cron/unreachable_retry.py): hold the failure notice — the re-run either
-        # delivers the real result or, once the ladder is exhausted, the next failure
-        # alerts normally. Mirrors Cowork's silent 5/15/30-minute re-runs.
-        from cron.unreachable_retry import will_retry
-        if will_retry(job):
+    if d.should_deliver and not d.success:
+        # A bounded automatic re-run is about to be scheduled (cron/unreachable_retry.py):
+        # hold the failure notice — the re-run either delivers the real result or, once it
+        # fails too, that failure alerts normally. Two nets: the never-reached-the-model
+        # ladder (5/15/30 minutes, mirrors Cowork) and the once-a-day re-run (60 seconds).
+        from cron.unreachable_retry import daily_retry_applies, will_retry
+        retrying = will_retry(job) if job.get("_model_unreachable") else daily_retry_applies(job)
+        if retrying:
             d.should_deliver = False
             logger.info(
                 "Job '%s': suppressing failure notice — automatic re-run pending", job["id"])
