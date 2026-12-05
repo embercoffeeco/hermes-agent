@@ -77,6 +77,22 @@ def test_unreachable_failure_pulls_next_run_earlier_then_ladder_exhausts(
     assert weekly["id"] not in {due["id"] for due in get_due_jobs()}
 
 
+def test_relayed_connection_error_counts_as_unreachable_only_before_any_model_call():
+    """The agent loop relays an exhausted APIConnectionError as text; the scheduler re-raises it
+    as a bare RuntimeError (Harry's domain radar, 2026-12-05 08:03)."""
+    class _Agent:
+        session_api_calls = 0
+
+    relayed = RuntimeError("Connection error.")
+    assert ur.is_model_unreachable_failure(relayed, _Agent())
+    assert ur.is_model_unreachable_failure(relayed, None)
+    reached = _Agent()
+    reached.session_api_calls = 2  # the model answered before the link dropped: not an outage
+    assert not ur.is_model_unreachable_failure(relayed, reached)
+    assert not ur.is_model_unreachable_failure(RuntimeError("Connection error. Retry later"), _Agent())
+    assert not ur.is_model_unreachable_failure(RuntimeError("agent reported failure"), _Agent())
+
+
 def test_will_retry_mirrors_plan_retry_yield(tmp_cron_home):
     """``will_retry`` answers True only when ``plan_retry`` would park a re-run. Called after
     ``mark_job_run`` — valid, the predictor reads only persisted job state."""
