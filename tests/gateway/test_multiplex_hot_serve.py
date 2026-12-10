@@ -20,7 +20,7 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
-from gateway.run_profile_reconcile import profile_serve_signature
+from gateway.run_profile_reconcile import _PROFILE_REVIVE_INTERVAL_SECS, profile_serve_signature
 from gateway.status import flush_runtime_status
 
 
@@ -51,6 +51,8 @@ def _runner(tmp_path, monkeypatch):
     runner._primary_profile_name = "default"
     runner.adapters = {}
     runner._profile_adapters = {}
+    runner._profile_ever_connected = set()
+    runner._profile_revive_last = {}
     runner._profile_failed_platforms = {}
     runner._failed_platforms = {}
     runner._agent_cache = {}
@@ -575,3 +577,53 @@ async def test_hot_added_profile_cannot_double_claim_a_live_secondary_token(tmp_
         await runner.reconcile_served_profiles()
     fp = GatewayRunner._adapter_credential_fingerprint(_Adapter("shared"))
     assert seen_claims["dupe"].get((Platform.DISCORD, fp)) == "alpha"
+
+
+@pytest.mark.asyncio
+async def test_adapterless_served_profile_is_revived_by_reconcile(tmp_path, monkeypatch):
+    """A served profile whose every adapter died (fatal handoff emptied its map) used to wait for
+    a config/.env change before anything rebuilt it: inbound stayed down for hours (2026-12-05
+    12:17-14:24, ember-outreach telegram). The reconcile must revive it, rate-limited, and must
+    not retry-storm a profile that never connected (credentials not added yet)."""
+    runner, home = _runner(tmp_path, monkeypatch)
+    _mkprofile(home, "alpha", "DISCORD_BOT_TOKEN=alpha-token\n")
+    _mkprofile(home, "beta", "beta-not-yet-configured\n")
+    with patch("hermes_cli.profiles.get_active_profile_name", return_value="default"):
+        await runner._start_secondary_profile_adapters()
+        assert runner._profile_adapters["alpha"].keys()
+        # What the real start path records on its success branch (the harness fake above
+        # predates the ledger): alpha served a connector, beta never did.
+        runner._note_profile_ever_connected("alpha")
+        assert "alpha" in runner._profile_ever_connected
+        assert "beta" not in runner._profile_ever_connected
+
+        # Every alpha adapter dies: the map empties, the signature stays acknowledged.
+        runner._profile_adapters["alpha"].clear()
+        starts = []
+        real_start = runner._start_one_profile_adapters
+
+        async def counting_start(name, profile_home, claimed):
+            starts.append(name)
+            return await real_start(name, profile_home, claimed)
+
+        runner._start_one_profile_adapters = counting_start
+        first = await runner.reconcile_served_profiles(reason="watcher")
+        assert first["rescanned"] == ["alpha"]
+        assert starts == ["alpha"]
+        assert runner._profile_adapters["alpha"][Platform.DISCORD].token.strip().endswith("alpha-token")
+
+        # Rate-limited: an immediate second reconcile with the adapter gone again does not
+        # retry-storm; the revive re-fires only after _PROFILE_REVIVE_INTERVAL_SECS.
+        runner._profile_adapters["alpha"].clear()
+        second = await runner.reconcile_served_profiles(reason="watcher")
+        assert starts == ["alpha"]
+        assert second["rescanned"] == []
+        runner._profile_revive_last["alpha"] -= _PROFILE_REVIVE_INTERVAL_SECS + 1
+        third = await runner.reconcile_served_profiles(reason="watcher")
+        assert starts == ["alpha", "alpha"]
+        assert third["rescanned"] == ["alpha"]
+
+        # A served profile that never had an adapter is the config-change path's job, not a
+        # periodic revive: beta's absence must not appear in any revive rescan.
+        assert "beta" not in runner._profile_ever_connected
+        assert all(name in ("alpha",) for name in starts)

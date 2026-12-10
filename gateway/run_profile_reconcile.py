@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -33,6 +34,12 @@ from utils import file_cache_version
 logger = logging.getLogger(__name__)
 
 _PROFILE_RESCAN_INTERVAL_SECS = 30.0
+# A served profile whose every adapter died (fatal handoff emptied its map, a half-finished serve)
+# used to wait for a config/.env change or a manual rescan before anything rebuilt it: inbound on
+# that profile stayed down for hours (2026-12-05 12:17-14:24, ember-outreach telegram). The watcher
+# revive re-runs the profile's adapter start at most this often, so a permanently broken profile
+# cannot retry-storm.
+_PROFILE_REVIVE_INTERVAL_SECS = 300.0
 _PROFILE_SIGNATURE_FILES = (".env",)  # config.yaml: the config backend's version, below
 # Bound for one own-gateway liveness probe (``live_gateway_pid_for_home``): the control-socket
 # read it can end in has no timeout of its own — on Windows the named pipe stalls there until
@@ -234,6 +241,8 @@ class GatewayProfileReconcileMixin:
             removed = [n for n in known if n not in live and n != active]
             changed = [n for n in live if n in known and n != active and n not in added
                        and profile_serve_signature(live[n]) != sigs.get(n)]
+            revive = self._profiles_needing_revive(live, known, active)
+            changed = list(changed) + [n for n in revive if n not in changed]
             current = {n: h for n, h in live.items() if n in known or n == active}
             return await self._apply_profile_changes(
                 current, added, removed, changed, reason=reason, live=live, result=result)
@@ -329,6 +338,47 @@ class GatewayProfileReconcileMixin:
             await self._after_profiles_added([(n, current[n]) for n in added])
         result["served_profiles"] = self.served_profile_names()
         return result
+
+    def _note_profile_ever_connected(self, name: str) -> None:
+        """Record that ``name`` served at least one adapter, once: the revive path below only
+        resurrect profiles that HAD adapters (a profile still awaiting its credentials belongs to
+        the config-change rescan, not to a periodic retry)."""
+        ever = getattr(self, "_profile_ever_connected", None)
+        if not isinstance(ever, set):
+            ever = self._profile_ever_connected = set()
+        ever.add(name)
+
+    def _profiles_needing_revive(self, live, known, active) -> list:
+        """Served profiles (not the active one) with a serve signature on record but zero live
+        adapters, due for a bounded periodic revive rescan. Rate-limited per profile so a profile
+        that cannot connect (bad token, no network) retries every
+        ``_PROFILE_REVIVE_INTERVAL_SECS`` instead of every watcher tick."""
+        adapters = getattr(self, "_profile_adapters", None) or {}
+        ever = getattr(self, "_profile_ever_connected", None)
+        if not isinstance(ever, set):
+            ever = self._profile_ever_connected = set()
+        last = getattr(self, "_profile_revive_last", None)
+        if not isinstance(last, dict):
+            last = self._profile_revive_last = {}
+        now = time.monotonic()
+        due = []
+        for name in known:
+            if name == active or name not in live:
+                continue
+            if adapters.get(name):
+                last.pop(name, None)
+                continue
+            if name not in ever:
+                continue
+            if now - last.get(name, 0.0) < _PROFILE_REVIVE_INTERVAL_SECS:
+                continue
+            last[name] = now
+            due.append(name)
+        if due:
+            logger.info(
+                "[MULTIPLEX] Profile(s) %s have no live adapter; revive rescan scheduled",
+                ", ".join(due))
+        return due
 
     def _drop_stale_platform_verdicts(self, name: str) -> None:
         """Before a changed profile's rescan, drop its ``<name>:<platform>`` status entries for

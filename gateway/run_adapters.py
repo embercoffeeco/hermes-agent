@@ -1381,6 +1381,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     claimed[claim] = profile_name
 
             connected += 1
+            self._note_profile_ever_connected(profile_name)
             logger.info("✓ %s connected (profile: %s)", platform.value, profile_name)
         return connected
 

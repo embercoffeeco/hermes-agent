@@ -3398,6 +3398,10 @@ class GatewayRunner(
         self._session_db_init_error: Optional[str] = None
         # Non-default profiles' adapters by profile then Platform; self.adapters stays the default's map.
         self._profile_adapters: dict[str, dict[Platform, BasePlatformAdapter]] = {}
+        # Reconcile revive bookkeeping: profiles that have served >=1 adapter, and the last
+        # revive-rescan attempt per profile (see run_profile_reconcile._profiles_needing_revive).
+        self._profile_ever_connected: set[str] = set()
+        self._profile_revive_last: dict[str, float] = {}
         # Each SERVED profile's gateway config, as loaded once by ``_load_secondary_profile_config``.
         # ``self.config`` is only the launch profile's: anything host-wide (restart notices) needs these.
         self._profile_configs: dict[str, Any] = {}
