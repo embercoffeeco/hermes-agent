@@ -73,6 +73,32 @@ async def test_network_ladder_start_polling_hang_does_not_wedge(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_start_polling_forwards_bounded_bootstrap_retries():
+    """PTB's start_polling bootstrap retries default to 0: one DNS blip during deleteWebhook
+    abort the attempt ("Failed run number 0 of 0. Aborting."). The adapter must pass a small
+    bounded bootstrap_retries so the ladder attempt itself rides out resolver flakiness."""
+    a = _bare_adapter()
+    app = MagicMock()
+    app.updater = AsyncMock()
+
+    async def start_polling_ok(**_kwargs):
+        a._record_polling_progress(a._polling_generation)
+
+    app.updater.start_polling = AsyncMock(side_effect=start_polling_ok)
+    a._app = app
+    a._await_cold_start_readiness = AsyncMock()
+
+    await asyncio.wait_for(
+        a._start_polling_resilient(drop_pending_updates=False, error_callback=None, require_progress=True),
+        timeout=10)
+    call = app.updater.start_polling.await_args
+    assert call is not None
+    kwargs = call.kwargs
+    assert kwargs["bootstrap_retries"] == tg_adapter._UPDATER_BOOTSTRAP_RETRIES
+    assert 0 < kwargs["bootstrap_retries"] < 5
+
+
+@pytest.mark.asyncio
 async def test_initial_connect_succeeds_on_current_generation_progress(monkeypatch):
     """Strict cold start returns True once THIS generation records progress."""
     monkeypatch.setattr(tg_adapter, "_INITIAL_POLLING_PROGRESS_TIMEOUT", 5.0)

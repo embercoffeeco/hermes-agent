@@ -318,6 +318,13 @@ from gateway.platforms.helpers import (
 _UPDATER_STOP_TIMEOUT = 15.0  # `await updater.stop()`, applied identically at every site
 _DISCONNECT_STEP_TIMEOUT = 2.0  # other disconnect() steps: short, so a swallowed cancel can't burn the fatal budget
 _UPDATER_START_TIMEOUT = 30.0  # start_polling() can hang on a degraded pool after a drain
+# PTB's start_polling bootstrap (deleteWebhook et al.) runs its own network retry loop with
+# ``bootstrap_retries`` (default 0: one DNS blip logs "Failed run number 0 of 0. Aborting." and
+# kills the whole attempt). A few in-place retries ride out the chronic resolver flakiness; on
+# exhaustion the error still propagates to the adapter's reconnect ladder unchanged. Two, not more:
+# each retry sleeps 1s plus the connect timeout itself, and the whole start_polling call must stay
+# inside _UPDATER_START_TIMEOUT.
+_UPDATER_BOOTSTRAP_RETRIES = 2
 # Initial connect is unhealthy until getUpdates completes one round trip; bootstrap fails closed so
 # GatewayRunner disposes the adapter and retries fresh.
 # Per-step bound for disconnect() awaits that are not updater.stop() itself. Kept short so a
@@ -1652,7 +1659,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             # helper and abandon the partial updater (caller rebuilds).
             await _await_with_thread_deadline(
                 app.updater.start_polling(
-                    allowed_updates=Update.ALL_TYPES, drop_pending_updates=drop_pending_updates, error_callback=_generation_error_callback),
+                    allowed_updates=Update.ALL_TYPES, drop_pending_updates=drop_pending_updates, error_callback=_generation_error_callback,
+                    bootstrap_retries=_UPDATER_BOOTSTRAP_RETRIES),
                 timeout=_UPDATER_START_TIMEOUT,
                 on_abandon=((lambda app=app: _shutdown_abandoned_app(app)) if abandon_app_on_timeout else None))
         finally:
