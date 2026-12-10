@@ -748,6 +748,7 @@ class GatewaySecondaryReconnectMixin:
                             # Free the slot now, as the launch profile's install does: a fatal on this adapter
                             # during the awaits below must queue a new reconnect, not find this one (#166987).
                             self._release_secondary_reconnect_slot(profile_name, platform, current_task)
+                            self._note_profile_ever_connected(profile_name)
                             hand_over_held_inbound(predecessor, adapter)
                             self._sync_voice_mode_state_to_adapter(adapter)
                             logger.info("✓ %s reconnected (profile: %s)", platform.value, profile_name)

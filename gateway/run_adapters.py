@@ -1451,6 +1451,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         self._sync_voice_mode_state_to_adapter(adapter)
         for claim in item.non_none_claims:
             claimed[claim] = profile_name
+        self._note_profile_ever_connected(profile_name)
         logger.info("✓ %s connected (profile: %s)", platform.value, profile_name)
         return 1
 
