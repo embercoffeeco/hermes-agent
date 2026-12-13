@@ -7,6 +7,7 @@ rather than silently leaving polling dead.
 """
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -412,14 +413,14 @@ async def test_heartbeat_force_escalates_wedged_recovery_task(monkeypatch):
     adapter._probe_pending_updates = AsyncMock()
     adapter._notify_fatal_error = AsyncMock()
 
-    # Controllable monotonic clock advanced by each (mocked) heartbeat sleep so
-    # the same wedged task is observed across the stuck threshold deterministically.
-    clock = [1000.0]
+    # A zero stuck threshold and a 1 ms heartbeat sleep: the same wedged task is seen on the next
+    # iteration deterministically. Do NOT fake time.monotonic here — the loop's clock is the event
+    # loop's clock, so a fake jump trips the wait_for deadline below and cancels the heartbeat.
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(tg_adapter, "_POLLING_ERROR_TASK_STUCK_TIMEOUT", 0.0)
 
     async def _fake_sleep(*_a, **_k):
-        clock[0] += 200.0
-
-    monkeypatch.setattr(tg_adapter.time, "monotonic", lambda: clock[0])
+        await real_sleep(0.001)
 
     with patch("asyncio.sleep", new=AsyncMock(side_effect=_fake_sleep)):
         await asyncio.wait_for(adapter._polling_heartbeat_loop(), timeout=5)
@@ -455,6 +456,72 @@ async def test_conflict_retry_also_drains_polling_connections():
 
 
 # ── Heartbeat probe ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_survives_a_cancellation_shielded_get_me(monkeypatch):
+    """2026-12-12: the watchdog must survive the very wedge it exists to catch.
+
+    ``asyncio.wait_for`` cancels its inner future at the deadline and then waits for that cancellation
+    to land. httpcore runs a hung socket close under ``AsyncShieldCancellation``, so the cancellation
+    never lands and ``wait_for`` never returns. A get_me() wedged that way silently killed the
+    heartbeat loop — and with it the wedged-recovery watchdog — for the life of the process: every
+    Telegram account logged one ladder attempt and went deaf until the gateway restarted (175 minutes,
+    twice). The probe is now bounded on the wall clock and abandoned, so the loop always comes back
+    round to the watchdog.
+    """
+    real_sleep = asyncio.sleep
+    adapter = _make_adapter()
+
+    async def _wedged():
+        await asyncio.Event().wait()  # never completes — the in-flight recovery task
+
+    wedged_task = asyncio.ensure_future(_wedged())
+    adapter._polling_error_task = wedged_task
+
+    release = threading.Event()
+
+    async def _wait_forever():
+        while not release.is_set():
+            await real_sleep(0.02)
+
+    async def _shielded_get_me(*_a, **_k):
+        try:
+            await _wait_forever()
+        except asyncio.CancelledError:
+            await _wait_forever()  # shielded cleanup: swallows the cancel and keeps waiting
+        return MagicMock()
+
+    mock_bot = MagicMock()
+    mock_bot.get_me = _shielded_get_me
+    mock_app = MagicMock()
+    mock_app.bot = mock_bot
+    adapter._app = mock_app
+    adapter._probe_pending_updates = AsyncMock()
+    adapter._notify_fatal_error = AsyncMock()
+
+    monkeypatch.setattr(tg_adapter, "_POLLING_ERROR_TASK_STUCK_TIMEOUT", 0.0)
+    monkeypatch.setattr(tg_adapter, "_HEARTBEAT_PROBE_TIMEOUT", 0.05, raising=False)
+
+    async def _fake_sleep(*_a, **_k):
+        await real_sleep(0.001)
+
+    with patch("asyncio.sleep", new=AsyncMock(side_effect=_fake_sleep)):
+        await asyncio.wait_for(adapter._polling_heartbeat_loop(), timeout=1.0)
+
+    assert adapter.has_fatal_error, (
+        "a get_me() whose cancellation is shielded hung the heartbeat loop, so the wedged recovery "
+        "task was never escalated"
+    )
+    adapter._notify_fatal_error.assert_awaited()
+
+    wedged_task.cancel()
+    try:
+        await wedged_task
+    except asyncio.CancelledError:
+        pass
+    release.set()  # let the abandoned probe finish so it does not outlive the loop
+    await real_sleep(0.2)
 
 
 @pytest.mark.asyncio
