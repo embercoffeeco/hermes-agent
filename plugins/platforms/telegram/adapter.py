@@ -360,6 +360,13 @@ _DRAIN_TIMEOUT = 15.0
 # — stop (_UPDATER_STOP_TIMEOUT) + drain (2x_DRAIN_TIMEOUT) + start (_UPDATER_START_TIMEOUT) + max backoff
 # (60s) is ~135s, so 300s is unambiguously stuck. See #66377.
 _POLLING_ERROR_TASK_STUCK_TIMEOUT = 300.0
+# Health-probe deadline for the heartbeat's get_me() / pending-queue probes. Enforced through
+# ``_await_with_thread_deadline``, never ``asyncio.wait_for``: httpcore runs a hung socket close under
+# ``AsyncShieldCancellation``, so ``wait_for`` cancels and then waits for a cancellation that never lands,
+# returning never. One wedged socket therefore killed the heartbeat loop for the life of the process, and
+# with it the wedged-recovery watchdog and the stall watchdog — the adapter stayed alive and deaf until a
+# restart (2026-12-12: 175 minutes of dead inbound, twice, across every Telegram account).
+_HEARTBEAT_PROBE_TIMEOUT = 15.0
 _POLLING_PROGRESS_TIMEOUT = 60.0  # generation unhealthy until getUpdates returns; exceeds one idle long-poll
 # Telegram answers a long-poll within ~50s; no round-trip for ~3x that while get_me() is healthy and
 # nothing is queued means a consumer wedged on a socket that never raises (CLOSE-WAIT behind a route flip).
@@ -1992,7 +1999,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # healthy transient (an update queued between arrival and the next getUpdates return, sub-second)
         # while fitting probe + re-probe inside one awake window.
         STUCK_CONFIRM_INTERVAL = 30
-        PROBE_TIMEOUT = 15        # seconds before declaring the path dead
+        PROBE_TIMEOUT = _HEARTBEAT_PROBE_TIMEOUT  # seconds before declaring the path dead
         # Wedged-recovery watchdog: note when a recovery task is first seen in-flight and force-escalate
         # if the *same* task object still runs past the stuck timeout.
         # Tracked locally so no _polling_error_task assignment site needs to stamp a timestamp: the
@@ -2041,7 +2048,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 # No get_me() ⇒ not a live polling client (torn down / test double): exit, don't spin.
                 if not callable(getattr(bot, "get_me", None)):
                     return
-                await asyncio.wait_for(bot.get_me(), PROBE_TIMEOUT)
+                # Wall-clock deadline, not wait_for: a get_me() wedged on a shielded socket close would
+                # otherwise hang this loop forever and take the wedged-recovery watchdog with it.
+                await _await_with_thread_deadline(
+                    bot.get_me(), PROBE_TIMEOUT, label="telegram-heartbeat", dump_on_blocked_loop=False)
                 # get_me() refreshes PTB's cached bot user: adopt a BotFather rename before routing on it.
                 self._bot_identity_checked_at = time.monotonic()
                 self._note_bot_username(getattr(bot, "username", None))
@@ -2166,7 +2176,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 reason="polling progress verifier: updater not running")
             return
         try:
-            await asyncio.wait_for(app.bot.get_me(), PROBE_TIMEOUT)
+            # Same wall-clock deadline as the heartbeat: wait_for can never return when the socket close
+            # under the probe is shielded (it cancels, then waits for the cancellation forever).
+            await _await_with_thread_deadline(
+                app.bot.get_me(), PROBE_TIMEOUT, label="telegram-verifier", dump_on_blocked_loop=False)
         except Exception as probe_err:
             if self._verifier_stale(generation, progress):
                 return
@@ -5397,7 +5410,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if not force and self._bot_identity_is_fresh():
             return
         try:
-            me = await asyncio.wait_for(bot.get_me(), self._BOT_IDENTITY_PROBE_TIMEOUT)
+            # Wall-clock deadline: an identity probe must never stall an inbound turn on a shielded socket.
+            me = await _await_with_thread_deadline(
+                bot.get_me(), self._BOT_IDENTITY_PROBE_TIMEOUT, label="telegram-identity",
+                dump_on_blocked_loop=False)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

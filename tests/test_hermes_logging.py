@@ -1213,6 +1213,32 @@ async def test_aiohttp_access_line_never_writes_a_query_credential_to_disk(herme
     assert secret not in log
 
 
+def test_record_factory_resolves_the_home_once(hermes_home, monkeypatch):
+    """The record factory must not walk the filesystem per log line.
+
+    ``Path.resolve()`` is a ``realpath`` walk of every path component and it used to run for every
+    record in the process, twice (factory, then the profile router). On 2026-12-12 the whole
+    gateway went log-silent for three hours and the blocked-loop dump pointed at ``pathlib.resolve``
+    under ``_session_record_factory``: logging itself was blocking on the filesystem.
+    """
+    real_resolve = Path.resolve
+    calls: list[str] = []
+
+    def _counting_resolve(self, *args, **kwargs):
+        calls.append(str(self))
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", _counting_resolve)
+    logger = logging.getLogger("hermes_agent.test.home_memo")
+    logger.warning("warm up")  # the first record for a home may resolve it
+    calls.clear()
+
+    for i in range(20):
+        logger.warning("record %d", i)
+
+    assert calls == [], f"Path.resolve() ran per log record: {calls[:5]}"
+
+
 def test_strict_url_pass_covers_absolute_urls_on_every_log_line():
     """A log file is a persistence sink (#133713): an absolute URL's credential params are masked on
     every logger, not only aiohttp's access line (whose relative request target keeps its own pass)."""

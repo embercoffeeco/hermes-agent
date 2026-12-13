@@ -260,6 +260,27 @@ def clear_session_context() -> None:
     _session_context.session_id = None
 
 
+_RESOLVED_HOME_MEMO: dict[str, str] = {}
+
+
+def _resolved_home(raw: str) -> str:
+    """``Path(raw).expanduser().resolve()``, memoised per raw string.
+
+    This runs under every log record in the process, twice (the record factory on the emitting
+    thread, then the profile router on the listener thread). ``resolve()`` is a ``realpath`` walk
+    of every path component, so a filesystem that stalls blocks the emitting thread inside logging
+    itself: on 2026-12-12 that silence spanned three hours, with the blocked-loop dump showing
+    ``pathlib.resolve`` under ``_session_record_factory``. The home is resolved once and the answer
+    reused; a changed HERMES_HOME is a new key, so it resolves once more.
+    """
+    hit = _RESOLVED_HOME_MEMO.get(raw)
+    if hit is not None:
+        return hit
+    resolved = str(Path(raw).expanduser().resolve())
+    _RESOLVED_HOME_MEMO[raw] = resolved
+    return resolved
+
+
 def _install_session_record_factory() -> None:
     """Replace the global LogRecord factory with one that adds ``session_tag``.
 
@@ -279,7 +300,7 @@ def _install_session_record_factory() -> None:
         # ContextVar is gone; keep the resolved home on the record so a
         # multiplex desktop ticker can route to the job owner's files (#97489).
         try:
-            record.hermes_home = str(get_hermes_home().resolve())  # type: ignore[attr-defined]
+            record.hermes_home = _resolved_home(str(get_hermes_home()))  # type: ignore[attr-defined]
         except Exception:
             record.hermes_home = ""  # type: ignore[attr-defined]
         return record
@@ -697,7 +718,7 @@ class _ProfileRoutingFileHandler(logging.Handler):
     def _home_for_record(self, record: logging.LogRecord) -> Path:
         raw_home = getattr(record, "hermes_home", "")
         try:
-            candidate = Path(raw_home).expanduser().resolve()
+            candidate = Path(_resolved_home(raw_home)) if raw_home else self._default_home
         except (TypeError, ValueError, OSError):
             candidate = self._default_home
         if candidate == self._default_home or candidate not in self._profile_homes:
