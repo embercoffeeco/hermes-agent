@@ -10,12 +10,25 @@ IO error) the boot snapshot stays ``None`` and detection no-ops — never a fals
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from hermes_cli._startup_fast import project_root_str
 
 _PROJECT_ROOT = Path(project_root_str())
 _boot_fingerprint: str | None = None
+
+# The files that define the managed-worker wire protocol between the gateway (the owner) and the worker
+# it spawns. A worker imports whatever is on disk, so when these change under a running gateway every
+# spawned worker dies at bootstrap (2026-12-10: ``invalid_managed_worker_bootstrap``). Any other commit
+# to the checkout leaves workers working, so the dispatcher gates on this, not on the whole-tree revision.
+PROTOCOL_FILES = (
+    "gateway/session_managed_worker.py",
+    "agent/managed_worker.py",
+    "gateway/session_kanban.py",
+    "gateway/session_worker_construct.py",
+)
+_boot_protocol: str | None = None
 
 
 def _fingerprint() -> str | None:
@@ -29,11 +42,24 @@ def _fingerprint() -> str | None:
         return None
 
 
+def _protocol_digest() -> str | None:
+    """Digest of the worker-protocol files on disk, or None when any is unreadable (proves nothing)."""
+    digest = hashlib.sha256()
+    try:
+        for name in PROTOCOL_FILES:
+            digest.update(name.encode() + b"\0" + (_PROJECT_ROOT / name).read_bytes() + b"\0")
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
 def record_boot_fingerprint() -> None:
-    """Snapshot the checkout revision at gateway startup (idempotent)."""
-    global _boot_fingerprint
+    """Snapshot the checkout revision and the worker-protocol digest at gateway startup (idempotent)."""
+    global _boot_fingerprint, _boot_protocol
     if _boot_fingerprint is None:
         _boot_fingerprint = _fingerprint()
+    if _boot_protocol is None:
+        _boot_protocol = _protocol_digest()
 
 
 def _short(fingerprint: str) -> str:
@@ -57,3 +83,13 @@ def detect_code_skew() -> tuple[str, str] | None:
     if current is None or current == _boot_fingerprint:
         return None
     return _short(_boot_fingerprint), _short(current)
+
+
+def detect_protocol_skew() -> tuple[str, str] | None:
+    """``(boot, disk)`` short digests if the worker-protocol files changed since boot, else ``None``.
+
+    Narrower than :func:`detect_code_skew`: a commit that leaves these files alone is not skew."""
+    current = _protocol_digest() if _boot_protocol is not None else None
+    if current is None or current == _boot_protocol:
+        return None
+    return _boot_protocol[:10], current[:10]

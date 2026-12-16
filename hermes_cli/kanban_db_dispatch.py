@@ -298,14 +298,17 @@ def _mark_owner_interrupt(conn: sqlite3.Connection, task_id: str, dead: _DeadWor
         dead.event_payload["interrupt_capped"] = True
 
 
-def _code_skew() -> Optional[tuple[str, str]]:
-    """``(boot_rev, disk_rev)`` when this gateway's checkout moved since boot, else None.
+_last_logged_skew: Optional[tuple[str, str]] = None
 
-    Only a gateway records a boot revision, so the CLI dispatcher always reads None here.
+
+def _code_skew() -> Optional[tuple[str, str]]:
+    """``(boot, disk)`` digests when the worker-protocol files changed since this gateway booted, else None.
+
+    Only a gateway records a boot digest, so the CLI dispatcher always reads None here.
     """
     try:
-        from gateway.code_skew import detect_code_skew
-        return detect_code_skew()
+        from gateway.code_skew import detect_protocol_skew
+        return detect_protocol_skew()
     except Exception:  # health: allow BLE001 -- a broken probe must never stop dispatch
         return None
 
@@ -2318,16 +2321,19 @@ def _tick_spawn_budget(
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
 
-    # Code-skew guard: the cron ticker already yields once the checkout moves under the gateway
-    # (#117275). A worker spawned now runs the new tree against this process's old protocol and
-    # dies at bootstrap, and each death spends a card's retry budget (Dec 10: 26 crashes, 15 cards).
+    # Code-skew guard: a worker spawned after the worker-protocol files changed under this gateway runs
+    # the new protocol against this process's old one and dies at bootstrap, and each death spends a
+    # card's retry budget (Dec 10: 30 crashes, 15 cards). Other commits to the checkout do not stop it.
     skew = _code_skew()
     if skew:
+        global _last_logged_skew
         result.code_skew = skew
-        _kb._log.warning(
-            "kanban dispatch: the checkout moved from %s to %s since this gateway booted; "
-            "spawning no new workers until it restarts (deferred, not dropped)", *skew
-        )
+        if skew != _last_logged_skew:  # once per change, not once per tick per board
+            _last_logged_skew = skew
+            _kb._log.warning(
+                "kanban dispatch: the worker protocol files changed (%s -> %s) since this gateway booted; "
+                "spawning no new workers until it restarts (deferred, not dropped)", *skew
+            )
         return False, None
 
     # Memory-pressure guard: a static cap can't see the host's actual state.
