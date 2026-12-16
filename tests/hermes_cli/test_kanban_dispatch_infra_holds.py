@@ -16,6 +16,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_owner_recovery as kor
 
 
 @pytest.fixture
@@ -25,6 +26,7 @@ def conn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "60")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kbd._recent_worker_exits.clear()
     kb.init_db()
@@ -38,8 +40,11 @@ def _dead_pid() -> int:
     return proc.pid
 
 
-def _run_and_lose(conn, tid: str, exit_code: int) -> None:
-    """Claim *tid*, then book a managed worker that exited with *exit_code*."""
+def _run_and_lose(conn, tid: str, exit_code: int, *, owner_says: str | None = None) -> None:
+    """Claim *tid*, then book a managed worker that exited with *exit_code*.
+
+    ``owner_says`` is the outcome the owner's admission ledger holds for the run (None: no receipt).
+    """
     host = kb._claimer_id().split(":", 1)[0]
     task = kb.claim_task(conn, tid, claimer=f"{host}:owner")
     assert task is not None
@@ -50,23 +55,65 @@ def _run_and_lose(conn, tid: str, exit_code: int) -> None:
                          "started_at": "x"}, run_id=task.current_run_id)
         kb._append_event(conn, tid, "worker_result", {"pid": interpreter, "claim_lock": task.claim_lock,
                          "exit_code": exit_code, "last_output": ""}, run_id=task.current_run_id)
+        if owner_says:
+            kb._append_event(conn, tid, "owner_admitted", {"db": "x", "session_id": "s", "request_id": "r",
+                             "pid": interpreter, "birth": "b"}, run_id=task.current_run_id)
     kbd.detect_crashed_workers(conn)
+
+
+@pytest.fixture
+def owner_ledger(monkeypatch):
+    """The owner's admission row for every receipt: terminal, settled with the given outcome."""
+    outcome = {"value": "interrupted"}
+    monkeypatch.setattr(kor, "_admission_row", lambda receipt: ("terminal", outcome["value"]))
+    return outcome
 
 
 def _state(conn, tid: str):
     return conn.execute("SELECT status, consecutive_failures FROM tasks WHERE id=?", (tid,)).fetchone()
 
 
-def test_owner_interrupt_exit_130_spends_no_retry_budget(conn):
+def test_an_interrupt_the_owner_recorded_spends_no_retry_budget(conn, owner_ledger):
     tid = kb.create_task(conn, title="interrupted", assignee="w")
-    for _ in range(kbd.DEFAULT_FAILURE_LIMIT + 1):  # more restarts than the limit allows failures
-        _run_and_lose(conn, tid, 130)
+    for _ in range(kbd._INTERRUPT_STREAK_CAP):
+        _run_and_lose(conn, tid, 130, owner_says="interrupted")
         assert tuple(_state(conn, tid)) == ("ready", 0)
+    run = conn.execute("SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC", (tid,)).fetchone()
+    assert run["outcome"] == "crashed" and '"interrupted": true' in run["metadata"]
+    assert kbd.check_respawn_guard(conn, tid) == "interrupted_cooldown"  # spaced, not an instant respawn
 
 
-def test_an_ordinary_nonzero_exit_still_counts(conn):
+def test_a_card_interrupted_past_the_cap_is_charged_like_any_crash(conn, owner_ledger):
+    tid = kb.create_task(conn, title="always interrupted", assignee="w")
+    for _ in range(kbd._INTERRUPT_STREAK_CAP):
+        _run_and_lose(conn, tid, 130, owner_says="interrupted")
+    _run_and_lose(conn, tid, 130, owner_says="interrupted")
+    assert tuple(_state(conn, tid)) == ("ready", 1)
+    _run_and_lose(conn, tid, 130, owner_says="interrupted")
+    assert _state(conn, tid)["status"] == "blocked"
+
+
+def test_exit_130_with_no_owner_record_is_a_plain_crash(conn):
+    # A worker that prints the 130 trailer but has no owner receipt (or one the owner did not settle
+    # interrupted) never earns the exemption: two in a row block the card.
+    tid = kb.create_task(conn, title="self-reported 130", assignee="w")
+    _run_and_lose(conn, tid, 130)
+    assert tuple(_state(conn, tid)) == ("ready", 1)
+    assert kbd.check_respawn_guard(conn, tid) != "interrupted_cooldown"
+    _run_and_lose(conn, tid, 130)
+    assert _state(conn, tid)["status"] == "blocked"
+
+
+def test_exit_130_the_owner_settled_as_something_else_is_a_plain_crash(conn, owner_ledger):
+    owner_ledger["value"] = "completed"
+    tid = kb.create_task(conn, title="owner disagrees", assignee="w")
+    _run_and_lose(conn, tid, 130, owner_says="completed")
+    assert tuple(_state(conn, tid)) == ("ready", 1)
+
+
+def test_an_ordinary_nonzero_exit_still_counts(conn, owner_ledger):
     tid = kb.create_task(conn, title="real crash", assignee="w")
-    _run_and_lose(conn, tid, 1)
+    _run_and_lose(conn, tid, 1, owner_says="interrupted")
     assert tuple(_state(conn, tid)) == ("ready", 1)
 
 
