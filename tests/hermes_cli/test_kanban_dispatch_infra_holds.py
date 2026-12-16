@@ -117,7 +117,7 @@ def test_an_ordinary_nonzero_exit_still_counts(conn, owner_ledger):
     assert tuple(_state(conn, tid)) == ("ready", 1)
 
 
-def test_no_workers_spawn_while_the_checkout_is_ahead_of_the_gateway(
+def test_no_workers_spawn_while_the_worker_protocol_is_ahead_of_the_gateway(
     conn, all_assignees_spawnable, monkeypatch,
 ):
     monkeypatch.setattr(kbd, "_code_skew", lambda: ("aaaaaaaaaa", "bbbbbbbbbb"))
@@ -161,3 +161,28 @@ def test_a_held_card_logs_one_respawn_guarded_event_per_reason(conn, all_assigne
     kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
     kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 42)
     assert count() == 2
+
+
+def test_only_a_change_to_the_worker_protocol_files_counts_as_skew(tmp_path, monkeypatch):
+    """A commit to the live checkout that leaves the worker protocol alone must not stall the board."""
+    from gateway import code_skew
+
+    for name in code_skew.PROTOCOL_FILES:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("v1")
+    (tmp_path / "unrelated.py").write_text("v1")
+    monkeypatch.setattr(code_skew, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(code_skew, "_boot_protocol", None)
+    assert code_skew.detect_protocol_skew() is None  # no boot digest: never a false positive
+    code_skew.record_boot_fingerprint()
+    assert code_skew.detect_protocol_skew() is None
+
+    (tmp_path / "unrelated.py").write_text("v2")
+    assert code_skew.detect_protocol_skew() is None
+
+    (tmp_path / code_skew.PROTOCOL_FILES[0]).write_text("v2")
+    boot, disk = code_skew.detect_protocol_skew()
+    assert boot != disk
+
+    (tmp_path / code_skew.PROTOCOL_FILES[0]).unlink()  # mid-checkout: unreadable proves nothing
+    assert code_skew.detect_protocol_skew() is None
