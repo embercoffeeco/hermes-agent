@@ -151,6 +151,10 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    code_skew: Optional[tuple[str, str]] = None
+    """``(boot_rev, disk_rev)`` when the checkout moved under this gateway since it
+    booted: no new workers this tick (they would import the new tree against the
+    old process's protocol and die at bootstrap). Cleared by a gateway restart."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -165,7 +169,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
-    for res in results:
+    results_list = list(results)
+    for res in results_list:
         if res is None:
             continue
         for _task_id, reason in res.respawn_guarded:
@@ -179,6 +184,10 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
+    for res in results_list:
+        if res is not None and res.code_skew:
+            parts.append("code_skew={}->{}".format(*res.code_skew))
+            break
     return ", ".join(parts)
 
 
@@ -254,6 +263,23 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
+
+
+# SIGINT convention. A kanban worker whose owner interrupted it (a forced gateway restart) exits
+# with it after "Operation interrupted: waiting for model response". The card did nothing wrong.
+_OWNER_INTERRUPT_EXIT_CODE = 130
+
+
+def _code_skew() -> Optional[tuple[str, str]]:
+    """``(boot_rev, disk_rev)`` when this gateway's checkout moved since boot, else None.
+
+    Only a gateway records a boot revision, so the CLI dispatcher always reads None here.
+    """
+    try:
+        from gateway.code_skew import detect_code_skew
+        return detect_code_skew()
+    except Exception:  # health: allow BLE001 -- a broken probe must never stop dispatch
+        return None
 
 
 _EXIT_TRAILER_RE = re.compile(
@@ -1302,7 +1328,10 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
+            # A forced gateway restart interrupts every live worker: that spends no retry budget,
+            # or two restarts in a day put the card back in Blocked for Matt to approve again.
+            interrupted = dead.kind == "nonzero_exit" and dead.code == _OWNER_INTERRUPT_EXIT_CODE
+            is_systemic = not interrupted and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
@@ -1315,6 +1344,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra=extra,
+                infrastructure=interrupted,
             )
         if tripped:
             auto_blocked.append(tid)
@@ -2110,7 +2140,14 @@ def _dispatch_lane_task(
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                # One row per hold, not one per tick: a card parked on its own PR logged 354 of them
+                # in 13 hours. A repeat only when something else happened on the card, or the reason changed.
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                if (last is None or last["kind"] != "respawn_guarded"
+                        or last["payload"] != _kb._json_or_null({"reason": guard_reason})):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2240,6 +2277,18 @@ def _tick_spawn_budget(
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
             spawn_budget = remaining
+
+    # Code-skew guard: the cron ticker already yields once the checkout moves under the gateway
+    # (#117275). A worker spawned now runs the new tree against this process's old protocol and
+    # dies at bootstrap, and each death spends a card's retry budget (Dec 10: 26 crashes, 15 cards).
+    skew = _code_skew()
+    if skew:
+        result.code_skew = skew
+        _kb._log.warning(
+            "kanban dispatch: the checkout moved from %s to %s since this gateway booted; "
+            "spawning no new workers until it restarts (deferred, not dropped)", *skew
+        )
+        return False, None
 
     # Memory-pressure guard: a static cap can't see the host's actual state.
     # critical -> spawn nothing this tick; elevated -> at most one new worker.
