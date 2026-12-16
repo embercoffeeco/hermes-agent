@@ -229,6 +229,34 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
 # SIGINT convention. A kanban worker whose owner interrupted it (a forced gateway restart) exits
 # with it after "Operation interrupted: waiting for model response". The card did nothing wrong.
 _OWNER_INTERRUPT_EXIT_CODE = 130
+# The owner's note for an admission it settled ``interrupted`` (``owner_attempt_note``). It is read from
+# the owner's own ledger for the run's receipt, so a worker that merely prints exit 130 never earns it.
+_OWNER_INTERRUPT_NOTE = "owner admission settled interrupted"
+# After this many consecutive interrupted runs the next one counts as a normal failure: a card that
+# keeps getting interrupted is the card's problem, not the restart's.
+_INTERRUPT_STREAK_CAP = 3
+
+
+def _mark_owner_interrupt(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker) -> None:
+    """Flag *dead* ``interrupted`` only on the owner's own record, within the streak cap."""
+    if (dead.kind != "nonzero_exit" or dead.code != _OWNER_INTERRUPT_EXIT_CODE
+            or dead.event_payload.get("attempt_note") != _OWNER_INTERRUPT_NOTE):
+        return
+    streak = 0
+    for run in conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, id DESC LIMIT ?", (task_id, _INTERRUPT_STREAK_CAP),
+    ):
+        meta = _kb._json_dict(run["metadata"])
+        if not (meta.get("interrupted") or meta.get("interrupt_capped")):
+            break
+        streak += 1
+    if streak < _INTERRUPT_STREAK_CAP:
+        dead.interrupted = True
+        dead.event_payload["interrupted"] = True  # _end_run copies this into the run metadata
+    else:
+        # Stays capped until a run ends some other way, so the charged run does not reset the streak.
+        dead.event_payload["interrupt_capped"] = True
 
 
 def _code_skew() -> Optional[tuple[str, str]]:
@@ -1038,6 +1066,9 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    interrupted: bool = False
+    """Exit 130 that the owner's own admission ledger settled ``interrupted`` for THIS run
+    (a forced restart or a Stop), inside the consecutive-interrupt cap: books no failure."""
 
     @property
     def run_outcome(self) -> str:
@@ -1185,6 +1216,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board, conn=conn)
             apply_attempt_note(conn, row["id"], pid, dead)
+            _mark_owner_interrupt(conn, row["id"], dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1292,9 +1324,10 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
-            # A forced gateway restart interrupts every live worker: that spends no retry budget,
-            # or two restarts in a day put the card back in Blocked for Matt to approve again.
-            interrupted = dead.kind == "nonzero_exit" and dead.code == _OWNER_INTERRUPT_EXIT_CODE
+            # A forced gateway restart interrupts every live worker: when the owner's ledger says so
+            # (_mark_owner_interrupt), that spends no retry budget, or two restarts in a day put the
+            # card back in Blocked for Matt to approve again.
+            interrupted = dead.interrupted
             is_systemic = not interrupted and fp_counts.get(_error_fingerprint(error_text), 0) >= 3
             extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
