@@ -137,6 +137,11 @@ class MessageEvent:
     # unknown). For adapters whose ``media_urls`` are random cache names (relay); the name is
     # display data only, never a path. Appended for positional compat.
     media_filenames: list[str] = field(default_factory=list)
+    # Where the text came from, read from the platform's structured fields, never the text (Telegram:
+    # ``{"forwarded": <origin type> or False, "reply", "quote", "external_reply", "via_bot"}``). None =
+    # the adapter does not record it, so a reader cannot tell typed words from a forward. Appended for
+    # positional compat.
+    origin: Optional[dict[str, Any]] = None
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -160,6 +165,11 @@ class MessageEvent:
         """One turn now answers *other* too: an addressed message wins, then an unknown one."""
         if self.reply_expected is not True and other.reply_expected is not False:
             self.reply_expected = other.reply_expected
+        # Every merge site (text batches, albums, text+photo pairing, busy steer) calls this, so the merged
+        # turn's origin is the union: one forwarded part marks the whole turn, one unknown part unknowns it.
+        if self.origin is not None or other.origin is not None:
+            self.origin = None if self.origin is None or other.origin is None else {
+                k: self.origin.get(k) or other.origin.get(k) or False for k in self.origin.keys() | other.origin.keys()}
 
     def absorb_turn_input(self, other: "MessageEvent") -> None:
         """One turn now carries *other*'s input too. A turn merged from two senders has no single
