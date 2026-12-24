@@ -353,6 +353,8 @@ _DRAIN_TIMEOUT = 15.0
 # — stop (_UPDATER_STOP_TIMEOUT) + drain (2x_DRAIN_TIMEOUT) + start (_UPDATER_START_TIMEOUT) + max backoff
 # (60s) is ~135s, so 300s is unambiguously stuck. See #66377.
 _POLLING_ERROR_TASK_STUCK_TIMEOUT = 300.0
+# Entity types that mark quoted or pasted text inside a message (MessageOrigin "quote_or_code").
+_QUOTE_OR_CODE_ENTITIES = frozenset({"blockquote", "expandable_blockquote", "pre", "code"})
 # Slow-cadence re-probe once the reconnect ladder is exhausted. The ladder proves fast retries are
 # useless (the route is down); handing the adapter to the supervisor costs a full gateway restart and
 # an operator. Re-probing every 5 minutes recovers the adapter on its own: stop, drain, restart polling,
@@ -6493,14 +6495,16 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     @staticmethod
     def _message_origin(message: Message) -> dict:
         """Where the text came from, from Telegram's structured fields only: ``forwarded`` is the forward
-        origin type (user, hidden_user, chat, channel) or False; a reader trusts the text as the sender's
-        own typed words only when every value is False."""
+        origin type (user, hidden_user, chat, channel) or False; ``quote_or_code`` marks a blockquote or code
+        span (pasted-looking text). Every value False is still not proof the sender typed the words."""
         forward = getattr(message, "forward_origin", None)
         forwarded = str(getattr(forward, "type", None) or "unknown") if forward is not None else False
         if not forwarded and (getattr(message, "is_automatic_forward", False) or any(
                 getattr(message, a, None) for a in ("forward_from", "forward_from_chat", "forward_sender_name", "forward_date"))):
             forwarded = "unknown"  # pre-Bot-API-7 fields, in case an older PTB is installed
-        return {"forwarded": forwarded,
+        entities = [*(getattr(message, "entities", None) or ()), *(getattr(message, "caption_entities", None) or ())]
+        return {"forwarded": forwarded, "attachment_text": False,  # set by inline_item_text when a file is inlined
+                "quote_or_code": any(str(getattr(e, "type", "")) in _QUOTE_OR_CODE_ENTITIES for e in entities),
                 **{k: getattr(message, a, None) is not None for k, a in (
                     ("reply", "reply_to_message"), ("quote", "quote"), ("external_reply", "external_reply"),
                     ("via_bot", "via_bot"))}}

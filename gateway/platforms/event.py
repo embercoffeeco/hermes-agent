@@ -138,7 +138,8 @@ class MessageEvent:
     # display data only, never a path. Appended for positional compat.
     media_filenames: list[str] = field(default_factory=list)
     # Where the text came from, read from the platform's structured fields, never the text (Telegram:
-    # ``{"forwarded": <origin type> or False, "reply", "quote", "external_reply", "via_bot"}``). None =
+    # ``{"forwarded": <origin type> or False, "reply", "quote", "external_reply", "via_bot", "quote_or_code",
+    # "attachment_text"}``). None =
     # the adapter does not record it, so a reader cannot tell typed words from a forward. Appended for
     # positional compat.
     origin: Optional[dict[str, Any]] = None

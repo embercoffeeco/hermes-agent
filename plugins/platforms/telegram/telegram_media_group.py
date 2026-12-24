@@ -43,6 +43,8 @@ def inline_item_text(event: Any, injection: str) -> None:
     event.__dict__[CAPTION_TEXT_ATTR] = event.text or ""
     event.text = f"{injection}\n\n{event.text}" if event.text else injection
     event.media_text_inlined = [True]
+    if isinstance(event.origin, dict):  # the file's words are not the sender's own; merges carry the mark
+        event.origin = {**event.origin, "attachment_text": True}
 
 
 def caption_text(event: Any) -> str:
