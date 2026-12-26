@@ -3477,6 +3477,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # two concurrent split replies to one chat cannot interleave their chunks (#114396).
         async with self._chat_send_lock(chat_id):
             result = await self._send_text_locked(chat_id, content, reply_to, metadata)
+        _working_ack.note_if_delivered(self, chat_id, result)
         return explain_username_chat_not_found(result, chat_id)  # live sends bypass standalone_send
 
     async def _send_text_locked(
@@ -3623,6 +3624,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             await self._record_sent_text(chat_id, message_id, quotable_text(content))
 
     async def edit_message(
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
+   ) -> SendResult:
+        """Edit a previously sent Telegram message (``_edit_message_body``); a landed edit counts as reply text out."""
+        result = await self._edit_message_body(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+        _working_ack.note_if_delivered(self, chat_id, result)
+        return result
+
+    async def _edit_message_body(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
    ) -> SendResult:
         """Edit a previously sent Telegram message.
@@ -5195,7 +5204,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     def _hold_chat_outbound_slot(self, chat_id: Any) -> None:
         """Arm/re-arm this chat's slot after an actual send/edit API call fires."""
-        _working_ack.note_text_out(self, chat_id)
         slot_until: dict[str, float] = self.__dict__.setdefault("_telegram_chat_outbound_slot_until", {})
         budget = getattr(self, "_telegram_chat_outbound_slot_secs", _TELEGRAM_CHAT_OUTBOUND_BUDGET_SECS)
         slot_until[str(normalize_telegram_chat_id(chat_id))] = (

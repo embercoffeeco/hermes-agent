@@ -28,7 +28,7 @@ def _chat_key(chat_id: Any) -> str:
 
 
 def note_text_out(adapter: Any, chat_id: Any) -> None:
-    """Record that reply text (send, edit or draft) went to ``chat_id`` now."""
+    """Record that reply text (send, edit or draft) reached ``chat_id`` now; call it only once Telegram accepted it."""
     sent: dict[str, float] = adapter.__dict__.setdefault("_telegram_text_out_at", {})
     sent[_chat_key(chat_id)] = asyncio.get_running_loop().time()
 
@@ -42,17 +42,38 @@ def _wanted(adapter: Any, event: Any) -> bool:
             and bool(getattr(source, "user_id", None)))
 
 
+def _still_due(adapter: Any, chat_id: Any, armed_at: float) -> bool:
+    if not adapter._bot:
+        return False  # disconnected: never hold the send lock across the reconnect wait
+    if adapter.__dict__.get("_telegram_text_out_at", {}).get(_chat_key(chat_id), float("-inf")) >= armed_at:
+        return False  # a reply is already on screen
+    # An approval prompt is waiting on the user.
+    return chat_id not in adapter._typing_paused and str(chat_id) not in adapter._typing_paused
+
+
 async def _ack_later(adapter: Any, event: Any, armed_at: float, delay: float) -> None:
     await asyncio.sleep(delay)
     chat_id = event.source.chat_id
-    if adapter.__dict__.get("_telegram_text_out_at", {}).get(_chat_key(chat_id), float("-inf")) >= armed_at:
-        return  # a reply is already on screen
-    if chat_id in adapter._typing_paused or str(chat_id) in adapter._typing_paused:
-        return  # an approval prompt is waiting on the user
+    if not _still_due(adapter, chat_id, armed_at):
+        return
     from gateway.platforms.base import _thread_metadata_for_event
 
-    result = await adapter.send(chat_id, WORKING_ACK_TEXT, metadata=_thread_metadata_for_event(event))
+    # Checked again under the chat's send lock (reentrant, so send() takes it again): a draft may land while we wait.
+    async with adapter._chat_send_lock(chat_id):
+        if not _still_due(adapter, chat_id, armed_at):
+            return
+        result = await adapter.send(chat_id, WORKING_ACK_TEXT, metadata=_thread_metadata_for_event(event))
     logger.info("[%s] working ack sent (success=%s)", adapter.name, getattr(result, "success", None))
+
+
+def note_if_delivered(adapter: Any, chat_id: Any, result: Any) -> None:
+    """``note_text_out`` for a send or edit that landed, or may have (a timed-out receipt can still be on screen)."""
+    raw = getattr(result, "raw_response", None)
+    raw = raw if isinstance(raw, dict) else {}
+    if raw.get("skipped"):
+        return
+    if getattr(result, "success", False) or raw.get("delivery_uncertain") or raw.get("delivered_message_ids"):
+        note_text_out(adapter, chat_id)
 
 
 def arm(adapter: Any, event: Any, delay: float = WORKING_ACK_AFTER_SECONDS) -> None:

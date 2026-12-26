@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("telegram")
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import ProcessingOutcome
+from gateway.platforms.base import ProcessingOutcome, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from plugins.platforms.telegram import telegram_working_ack as ack
@@ -18,6 +18,7 @@ from plugins.platforms.telegram.adapter import TelegramAdapter
 def _adapter(**extra):
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test", extra=extra))
     adapter.send = AsyncMock()
+    adapter._bot = AsyncMock()
     return adapter
 
 
@@ -94,3 +95,31 @@ async def test_processing_hooks_arm_and_disarm():
     await asyncio.sleep(0)
     assert task.cancelled()
     adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_text_that_lands_while_the_ack_waits_for_the_send_lock_cancels_it():
+    adapter, event = _adapter(), _event()
+    async with adapter._chat_send_lock("42"):  # another reply is mid-send
+        ack.arm(adapter, event, delay=0.01)
+        task = _armed(adapter, event)
+        await asyncio.sleep(0.05)  # the ack passed its first check and now waits on the lock
+        ack.note_text_out(adapter, "42")  # a streamed draft lands meanwhile
+    await _finish(task)
+    adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, counts", [
+    (SendResult(success=False, error="timed out", retryable=True), False),
+    (SendResult(success=True, message_id="7"), True),
+    (SendResult(success=False, error="timed out", raw_response={"delivery_uncertain": True}), True),
+])
+async def test_only_a_send_telegram_accepted_counts_as_text_out(result, counts):
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="111:offline-test"))
+    adapter._bot = AsyncMock()
+    adapter._send_text_locked = AsyncMock(return_value=result)
+    adapter._hold_chat_outbound_slot("42")  # reserving the slot is not text out
+    assert "_telegram_text_out_at" not in adapter.__dict__
+    await adapter.send("42", "the answer")
+    assert ("_telegram_text_out_at" in adapter.__dict__) is counts

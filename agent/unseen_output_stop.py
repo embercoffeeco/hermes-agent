@@ -57,6 +57,9 @@ def build_unseen_output_nudge(agent: Any, final_response: Any, messages: Iterabl
         return None
     if str(getattr(agent, "platform", "") or "").lower() not in _CHAT_PLATFORMS:
         return None
-    if not refers_to_unseen_output(final_response) or not _turn_called_tool(messages):
+    # A late-LSP note is a durable user-role row the scan stops at; it is only issued after this turn edited files.
+    lsp_notes = getattr(agent, "_lsp_turn_end_notes", 0)
+    ran_tool = (isinstance(lsp_notes, int) and lsp_notes > 0) or _turn_called_tool(messages)
+    if not refers_to_unseen_output(final_response) or not ran_tool:
         return None
     return UNSEEN_OUTPUT_NUDGE

@@ -36,6 +36,14 @@ def test_nudge_needs_a_chat_platform_a_tool_this_turn_and_no_earlier_nudge():
     assert _turn_called_tool([*ran_tool, {"role": "user", "content": "verify", "_verification_stop_synthetic": True}])
 
 
+def test_a_late_lsp_note_does_not_hide_this_turns_tool_call():
+    """The late-LSP gate appends an unflagged user row after the tool result (CodeRabbit, fork PR #4)."""
+    turn = [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": []}, {"role": "tool", "content": "x"},
+            {"role": "assistant", "content": "done"}, {"role": "user", "content": "[System note: the language server ...]"}]
+    assert not build_unseen_output_nudge(SimpleNamespace(platform="telegram"), "See the tool output.", turn)
+    assert build_unseen_output_nudge(SimpleNamespace(platform="telegram", _lsp_turn_end_notes=1), "See the tool output.", turn)
+
+
 def _response(content):
     message = SimpleNamespace(content=content, tool_calls=None)
     return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], model="test/model", usage=None)
