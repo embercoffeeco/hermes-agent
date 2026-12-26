@@ -68,18 +68,24 @@ class GatewayInboundHooksMixin:
         (Desktop / Conduit Bot Chat, ``session.submit``) has no ingress offer: it is offered here,
         when its row executes. A row executes at most once (only ``queued`` rows are claimed; a
         lost ``started`` one becomes ``unknown`` and is never replayed), so that is still once. A
-        consumed local turn's message and reply are written to the transcript, as a short turn's
-        would be, since no agent run persists them."""
+        consumed local turn is written to the transcript (message and reply, as a short turn's would
+        be) only when the plugin's result says ``"persist": True``; otherwise nothing is kept, so a
+        plugin may consume a message to keep it out of history."""
         from gateway.run_inbound_consumer import run_post_admission_hook
         from gateway.session_ingress import executing_admission
         if not executing_admission.get():
             return await run_post_admission_hook(self, event, source, session_key)
         if not self._hm_offers_local_admission(event, source):
             return False, None
-        consumed, reply = await run_post_admission_hook(self, event, source, session_key)
-        if consumed:
+        from gateway.run_inbound_consumer import post_admission_result
+        handled = await post_admission_result(self, event, source, session_key)
+        if handled is None:
+            return False, None
+        reply = handled.get("reply")
+        reply = reply if isinstance(reply, str) and reply.strip() else None
+        if handled.get("persist") is True:
             await self._hm_record_consumed_local_turn(event, session_key, reply)
-        return consumed, reply
+        return True, reply
 
     @staticmethod
     def _hm_offers_local_admission(event: MessageEvent, source: SessionSource) -> bool:

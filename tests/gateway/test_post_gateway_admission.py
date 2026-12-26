@@ -252,7 +252,7 @@ async def test_a_local_viewer_turn_is_offered_once_at_execution_and_saved_as_a_s
 
     fired = []
     _register(lambda **kwargs: fired.append(kwargs) or (
-        {"action": "handled", "reply": "#338 done."} if kwargs["text"] == "338 done" else None))
+        {"action": "handled", "reply": "#338 done.", "persist": True} if kwargs["text"] == "338 done" else None))
     runner = _runner()
     store = _Transcript(runner)
     event = _local_event()
@@ -290,7 +290,7 @@ async def test_only_a_local_viewers_own_message_is_offered_at_execution(case):
 async def test_a_failed_transcript_write_still_delivers_the_reply():
     from gateway.run_inbound_hooks import GatewayInboundHooksMixin
 
-    _register(lambda **_kwargs: {"action": "handled", "reply": "#338 done."})
+    _register(lambda **_kwargs: {"action": "handled", "reply": "#338 done.", "persist": True})
     runner = _runner()
     runner._async_session_store = SimpleNamespace(
         _store=runner.session_store, lookup_by_session_key=AsyncMock(side_effect=OSError("db gone")))
@@ -303,7 +303,8 @@ async def test_a_failed_transcript_write_still_delivers_the_reply():
 @pytest.mark.asyncio
 async def test_the_executing_local_turn_reaches_the_hook_through_handle_message():
     """The in-slot call site: a consumed Bot Chat turn returns its reply and never runs the agent."""
-    _register(lambda **kwargs: {"action": "handled", "reply": "#338 done."} if kwargs["text"] == "338 done" else None)
+    _register(lambda **kwargs: {"action": "handled", "reply": "#338 done.", "persist": True}
+              if kwargs["text"] == "338 done" else None)
     runner = _runner()
     runner.adapters[Platform.LOCAL] = SimpleNamespace(send=AsyncMock())
     store = _Transcript(runner)
@@ -312,3 +313,19 @@ async def test_the_executing_local_turn_reaches_the_hook_through_handle_message(
         runner._handle_message_with_agent.assert_not_awaited()
         assert await runner._handle_message(_local_event("what is late?")) == "agent-ok"
     assert [role for _sid, role, _text in store.rows] == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_a_consumed_local_turn_is_kept_out_of_the_transcript_unless_the_plugin_asks():
+    """A plugin may consume a message to keep it out of history (a pasted secret): without
+    ``"persist": True`` nothing is written; the reply is still delivered."""
+    from gateway.run_inbound_hooks import GatewayInboundHooksMixin
+
+    _register(lambda **kwargs: {"action": "handled", "reply": "Stored it, not in the chat."})
+    runner = _runner()
+    store = _Transcript(runner)
+    event = _local_event("my api key is sk-secret")
+    with _executing():
+        assert await GatewayInboundHooksMixin._hm_post_admission_consume(
+            runner, event, event.source, "key") == (True, "Stored it, not in the chat.")
+    assert store.rows == []
