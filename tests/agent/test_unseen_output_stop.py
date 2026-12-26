@@ -11,7 +11,7 @@ from run_agent import AIAgent
 
 @pytest.mark.parametrize("text", [
     "Done. See above for the list.", "It is the last result above.", "As shown above, two failed.",
-    "Details are in the tool output.", "The output above has the totals.",
+    "Details are in the tool output.", "The output above has the totals.", "See the last result.",
 ])
 def test_pointers_at_unseen_output_are_detected(text):
     assert refers_to_unseen_output(text)
@@ -19,6 +19,7 @@ def test_pointers_at_unseen_output_are_detected(text):
 
 @pytest.mark.parametrize("text", [
     "Orders above $10 ship free.", "Sales were above average this week.", "Here are the three totals: 4, 5, 6.",
+    "From the tool output, 42 records were imported.", "The last result is 42.",
 ])
 def test_ordinary_prose_is_not_a_pointer(text):
     assert not refers_to_unseen_output(text)
@@ -32,6 +33,7 @@ def test_nudge_needs_a_chat_platform_a_tool_this_turn_and_no_earlier_nudge():
     assert not build_unseen_output_nudge(telegram, "see above", ran_tool[:1])
     assert not build_unseen_output_nudge(SimpleNamespace(platform="telegram", _unseen_output_nudges=1), "see above", ran_tool)
     assert not _turn_called_tool([*ran_tool, {"role": "user", "content": "next"}])
+    assert _turn_called_tool([*ran_tool, {"role": "user", "content": "verify", "_verification_stop_synthetic": True}])
 
 
 def _response(content):
@@ -92,10 +94,10 @@ def test_second_pointing_reply_is_delivered_as_is(agent, monkeypatch):
     assert result["final_response"] == "Still: see above."
 
 
-def test_no_nudge_when_the_pointing_answer_was_already_streamed():
+def test_a_streamed_pointer_still_gets_the_nudge():  # streaming the pointer does not show what it points at
     ran_tool = [{"role": "user", "content": "q"}, {"role": "tool", "content": "x"}]
     streamed = SimpleNamespace(platform="telegram", _interim_content_was_streamed=lambda text: True)
-    assert not build_unseen_output_nudge(streamed, "see above", ran_tool)
+    assert build_unseen_output_nudge(streamed, "see above", ran_tool)
 
 
 def test_flagged_pair_left_mid_history_is_stripped_at_finalize():

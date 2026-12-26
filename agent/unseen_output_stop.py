@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Optional
 
+from agent.conversation_compression_scaffolding import has_scaffolding_flag
+
 # Chat surfaces that deliver only the assistant's text. Local surfaces (CLI, TUI, desktop) show
 # tool output, so a pointer to it is fine there.
 _CHAT_PLATFORMS = frozenset({
@@ -21,8 +23,9 @@ _CHAT_PLATFORMS = frozenset({
 _UNSEEN_REFERENCE = re.compile(
     r"\b(?:see|shown|listed|printed|returned|displayed|output|outputs|results?)\s+above\b"
     r"|\babove\s+(?:output|outputs|results?)\b"
-    r"|\b(?:in|from)\s+the\s+tool\s+(?:output|results?)\b"
-    r"|\bthe\s+last\s+result\b",
+    # An answer that states the content ("From the tool output, 42 rows"; "The last result is 42") is not a pointer.
+    r"|\b(?:see|check|is|are)\s+(?:shown\s+)?in\s+the\s+tool\s+(?:output|results?)\b"
+    r"|\b(?:see|check)\s+the\s+(?:tool\s+(?:output|results?)|last\s+result)\b",
     re.IGNORECASE,
 )
 
@@ -38,12 +41,12 @@ def refers_to_unseen_output(text: Any) -> bool:
 
 
 def _turn_called_tool(messages: Iterable[dict] | None) -> bool:
-    """True when a tool result follows the latest user row (this turn ran a tool)."""
+    """True when a tool result follows the latest real user row (this turn ran a tool); nudge rows are not a boundary."""
     for msg in reversed(list(messages or ())):
         role = msg.get("role") if isinstance(msg, dict) else None
         if role == "tool":
             return True
-        if role == "user":
+        if role == "user" and not has_scaffolding_flag(msg):
             return False
     return False
 
@@ -56,7 +59,4 @@ def build_unseen_output_nudge(agent: Any, final_response: Any, messages: Iterabl
         return None
     if not refers_to_unseen_output(final_response) or not _turn_called_tool(messages):
         return None
-    streamed = getattr(agent, "_interim_content_was_streamed", None)
-    if callable(streamed) and streamed(final_response):
-        return None  # already on the user's screen as a live draft; a restatement would only repeat it
     return UNSEEN_OUTPUT_NUDGE

@@ -26,35 +26,63 @@ def _event(chat_type="dm", message_type=MessageType.TEXT, internal=False):
     return MessageEvent(text="hello", message_type=message_type, source=source, internal=internal)
 
 
-async def _settle():
-    await asyncio.sleep(0.05)
+def _armed(adapter, event):
+    return adapter.__dict__.get("_telegram_working_ack_tasks", {}).get(id(event))
+
+
+async def _finish(task):
+    """Wait for the ack task itself to end (sent, skipped or cancelled), never a fixed sleep."""
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
 
 
 @pytest.mark.asyncio
 async def test_quiet_dm_turn_gets_one_ack():
     adapter, event = _adapter(), _event()
     ack.arm(adapter, event, delay=0.01)
+    task = _armed(adapter, event)
     ack.arm(adapter, event, delay=0.01)  # same inbound message: still one
-    await _settle()
+    assert _armed(adapter, event) is task
+    await _finish(task)
     adapter.send.assert_awaited_once()
     assert adapter.send.await_args.args[:2] == ("42", "On it.")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["text_out", "approval_wait", "flag_off", "group", "internal", "not_text", "finished"])
+@pytest.mark.parametrize("case", ["text_out", "approval_wait", "finished"])
 async def test_no_ack(case):
-    adapter = _adapter(working_ack=False) if case == "flag_off" else _adapter()
-    event = _event(chat_type="group" if case == "group" else "dm", internal=case == "internal",
-                   message_type=MessageType.COMMAND if case == "not_text" else MessageType.TEXT)
+    adapter, event = _adapter(), _event()
     ack.arm(adapter, event, delay=0.01)
+    task = _armed(adapter, event)
     if case == "text_out":
         ack.note_text_out(adapter, "42")
     if case == "approval_wait":
         adapter.pause_typing_for_chat("42")
     if case == "finished":
         ack.disarm(adapter, event)
-    await _settle()
+    await _finish(task)
     adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["flag_off", "group", "internal", "not_text"])
+async def test_never_armed(case):
+    adapter = _adapter(working_ack=False) if case == "flag_off" else _adapter()
+    event = _event(chat_type="group" if case == "group" else "dm", internal=case == "internal",
+                   message_type=MessageType.COMMAND if case == "not_text" else MessageType.TEXT)
+    ack.arm(adapter, event, delay=0.01)
+    assert _armed(adapter, event) is None
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_draft_frame_does_not_count_as_text_out():
+    from plugins.platforms.telegram.telegram_flood_window import send_draft
+
+    adapter = _adapter()
+    adapter._bot = AsyncMock()
+    adapter._record_send_flood_cooldown("42", 30)  # inside the flood window: the frame is skipped
+    result = await send_draft(adapter, "42", 1, "partial", None)
+    assert (result.raw_response or {}).get("skipped")
+    assert "_telegram_text_out_at" not in adapter.__dict__
 
 
 @pytest.mark.asyncio
