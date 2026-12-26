@@ -1204,7 +1204,7 @@ async def test_plugin_tap_handler_rebound_after_add_handler_is_still_receipted(m
         taps.append(incoming.update_id)
         raise ApplicationHandlerStop
 
-    async with connected(monkeypatch) as (adapter, app, delivered):
+    async with connected(monkeypatch) as (adapter, app, _delivered):
         caplog.set_level(stdlib_logging.INFO, logger="plugins.platforms.telegram.update_admission")
         handler = CallbackQueryHandler(on_button, pattern=r"^ea:")
         app.add_handler(handler, group=-1)
