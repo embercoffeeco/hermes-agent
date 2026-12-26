@@ -117,6 +117,8 @@ async def send_draft(adapter: Any, chat_id: str, draft_id: int, content: str, me
         _TEXT_SEND_DEADLINE, _await_with_thread_deadline, _redact_telegram_error_text, normalize_telegram_chat_id, utf16_len)
     if not adapter._bot:
         return SendResult(success=False, error="not_connected")
+    from plugins.platforms.telegram.telegram_working_ack import note_text_out
+    note_text_out(adapter, chat_id)  # a streamed draft is reply text on screen
     from telegram.constants import ParseMode  # not the adapter's: a lazy PTB install rebinds only the gateway's copy
     # A frame inside the chat's flood window is skipped (#107612): the next frame or the final send supersedes it.
     if (skipped := skipped_draft(adapter, chat_id)) is not None:
