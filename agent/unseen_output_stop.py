@@ -10,7 +10,6 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Optional
 
-from agent.conversation_compression_scaffolding import has_scaffolding_flag
 
 # Chat surfaces that deliver only the assistant's text. Local surfaces (CLI, TUI, desktop) show
 # tool output, so a pointer to it is fine there.
@@ -41,12 +40,15 @@ def refers_to_unseen_output(text: Any) -> bool:
 
 
 def _turn_called_tool(messages: Iterable[dict] | None) -> bool:
-    """True when a tool result follows the latest real user row (this turn ran a tool); nudge rows are not a boundary."""
+    """True when a tool result follows the latest genuine user message (this turn ran a tool); flagged
+    nudges and durable recovery notes (stall continuation, acknowledgment) are not a boundary."""
+    from agent.conversation_compression import _is_real_user_message  # lazy: import cycle via the stop gates
+
     for msg in reversed(list(messages or ())):
         role = msg.get("role") if isinstance(msg, dict) else None
         if role == "tool":
             return True
-        if role == "user" and not has_scaffolding_flag(msg):
+        if role == "user" and _is_real_user_message(msg):
             return False
     return False
 

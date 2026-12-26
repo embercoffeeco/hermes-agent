@@ -51,18 +51,37 @@ def _still_due(adapter: Any, chat_id: Any, armed_at: float) -> bool:
     return chat_id not in adapter._typing_paused and str(chat_id) not in adapter._typing_paused
 
 
+def _ack_metadata(event: Any) -> dict | None:
+    """Thread and reply metadata for a DM ack, as core's ``_thread_metadata_for_event`` builds it (not a plugin API)."""
+    source = event.source
+    thread_id = getattr(source, "thread_id", None)
+    if thread_id is None:
+        return None
+    metadata: dict[str, Any] = {"thread_id": thread_id, "telegram_dm_topic_reply_fallback": True}
+    if str(thread_id) not in {"", "1"}:
+        metadata["direct_messages_topic_id"] = str(thread_id)
+    anchor = getattr(event, "reply_anchor_override", None)
+    if anchor is None:
+        anchor = getattr(event, "message_id", None) or getattr(event, "reply_to_message_id", None)
+    anchor = anchor or getattr(source, "message_id", None)
+    if anchor is not None:
+        metadata["telegram_reply_to_message_id"] = str(anchor)
+    profile = str(getattr(source, "profile", None) or "").strip()
+    if profile:
+        metadata["hermes_profile"] = profile
+    return metadata
+
+
 async def _ack_later(adapter: Any, event: Any, armed_at: float, delay: float) -> None:
     await asyncio.sleep(delay)
     chat_id = event.source.chat_id
     if not _still_due(adapter, chat_id, armed_at):
         return
-    from gateway.platforms.base import _thread_metadata_for_event
-
     # Checked again under the chat's send lock (reentrant, so send() takes it again): a draft may land while we wait.
     async with adapter._chat_send_lock(chat_id):
         if not _still_due(adapter, chat_id, armed_at):
             return
-        result = await adapter.send(chat_id, WORKING_ACK_TEXT, metadata=_thread_metadata_for_event(event))
+        result = await adapter.send(chat_id, WORKING_ACK_TEXT, metadata=_ack_metadata(event))
     logger.info("[%s] working ack sent (success=%s)", adapter.name, getattr(result, "success", None))
 
 

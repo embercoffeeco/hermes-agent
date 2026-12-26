@@ -100,13 +100,31 @@ async def test_processing_hooks_arm_and_disarm():
 @pytest.mark.asyncio
 async def test_text_that_lands_while_the_ack_waits_for_the_send_lock_cancels_it():
     adapter, event = _adapter(), _event()
-    async with adapter._chat_send_lock("42"):  # another reply is mid-send
+    take_lock, at_lock = adapter._chat_send_lock, asyncio.Event()
+
+    def spy(chat_id):
+        at_lock.set()  # the ack passed its first check and now asks for the lock
+        return take_lock(chat_id)
+
+    async with take_lock("42"):  # another reply is mid-send
+        adapter._chat_send_lock = spy
         ack.arm(adapter, event, delay=0.01)
         task = _armed(adapter, event)
-        await asyncio.sleep(0.05)  # the ack passed its first check and now waits on the lock
+        await asyncio.wait_for(at_lock.wait(), timeout=2)
         ack.note_text_out(adapter, "42")  # a streamed draft lands meanwhile
     await _finish(task)
     adapter.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("thread_id, override, profile", [(None, None, ""), ("1", None, ""), ("7", None, "harry"), ("7", "99", "")])
+def test_ack_metadata_matches_core_thread_metadata(thread_id, override, profile):
+    from gateway.platforms.base import _thread_metadata_for_event
+
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="88", thread_id=thread_id,
+                           profile=profile or None)
+    event = MessageEvent(text="hello", message_type=MessageType.TEXT, source=source, message_id="5",
+                         reply_anchor_override=override)
+    assert ack._ack_metadata(event) == _thread_metadata_for_event(event)
 
 
 @pytest.mark.asyncio

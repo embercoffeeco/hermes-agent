@@ -44,6 +44,15 @@ def test_a_late_lsp_note_does_not_hide_this_turns_tool_call():
     assert build_unseen_output_nudge(SimpleNamespace(platform="telegram", _lsp_turn_end_notes=1), "See the tool output.", turn)
 
 
+def test_a_stall_continuation_nudge_is_not_a_new_user_message():
+    from session_rules.turns import _CODEX_ACK_CONTINUATION_NUDGE, _DEGENERATE_FINAL_NUDGE
+
+    ran_tool = [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": []}, {"role": "tool", "content": "x"}]
+    for nudge in (_CODEX_ACK_CONTINUATION_NUDGE, _DEGENERATE_FINAL_NUDGE):
+        turn = [*ran_tool, {"role": "assistant", "content": "ok"}, {"role": "user", "content": nudge}]
+        assert build_unseen_output_nudge(SimpleNamespace(platform="telegram"), "See above.", turn)
+
+
 def _response(content):
     message = SimpleNamespace(content=content, tool_calls=None)
     return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], model="test/model", usage=None)
