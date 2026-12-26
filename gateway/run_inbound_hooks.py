@@ -116,9 +116,9 @@ class GatewayInboundHooksMixin:
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
                         _carry_replied_voice_answer(event, event, _new_text)
-                        event.text = _new_text
+                        event.text, event.origin = _new_text, None  # hook text is not the sender's own words
                     else:
-                        rewritten = dataclasses.replace(event, text=_new_text)
+                        rewritten = dataclasses.replace(event, text=_new_text, origin=None)
                         carry_callback(event, rewritten)
                         rewritten._rewritten_from = event  # accept_interrupt reaches the adapter's event
                         _carry_replied_voice_answer(event, rewritten, _new_text)

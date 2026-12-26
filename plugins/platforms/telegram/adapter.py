@@ -6490,6 +6490,26 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 self.name, reply_to_id)
         return reply_to_id, reply_to_text
 
+    # Entity types that mark quoted or pasted text inside a message (origin "quote_or_code").
+    _QUOTE_OR_CODE_ENTITIES = frozenset({"blockquote", "expandable_blockquote", "pre", "code"})
+
+    @classmethod
+    def _message_origin(cls, message: Message) -> dict:
+        """Where the text came from, from Telegram's structured fields only: ``forwarded`` is the forward
+        origin type (user, hidden_user, chat, channel) or False; ``quote_or_code`` marks a blockquote or code
+        span (pasted-looking text). Every value False is still not proof the sender typed the words."""
+        forward = getattr(message, "forward_origin", None)
+        forwarded = str(getattr(forward, "type", None) or "unknown") if forward is not None else False
+        if not forwarded and (getattr(message, "is_automatic_forward", False) or any(
+                getattr(message, a, None) for a in ("forward_from", "forward_from_chat", "forward_sender_name", "forward_date"))):
+            forwarded = "unknown"  # pre-Bot-API-7 fields, in case an older PTB is installed
+        entities = [*(getattr(message, "entities", None) or ()), *(getattr(message, "caption_entities", None) or ())]
+        return {"forwarded": forwarded, "attachment_text": False,  # set by inline_item_text when a file is inlined
+                "quote_or_code": any(str(getattr(e, "type", "")) in cls._QUOTE_OR_CODE_ENTITIES for e in entities),
+                **{k: getattr(message, a, None) is not None for k, a in (
+                    ("reply", "reply_to_message"), ("quote", "quote"), ("external_reply", "external_reply"),
+                    ("via_bot", "via_bot"))}}
+
     def _build_message_event(self, message: Message, msg_type: MessageType, update_id: Optional[int] = None) -> MessageEvent:
         """Build a MessageEvent from a Telegram message. ``update_id`` lets ``/restart`` record the
         triggering offset so the new gateway process advances past it."""
@@ -6533,7 +6553,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             user_id=source.user_id, user_name=source.user_name,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, auto_skill=topic_skill,
             channel_prompt=group_identity_prompt(self, message, channel_prompt), reply_expected=group_reply_expected(self, message, chat_type),
-            edit_revision=self._edit_revision(message, update_id), timestamp=message.date)
+            edit_revision=self._edit_revision(message, update_id), timestamp=message.date,
+            origin=self._message_origin(message))
 
     @staticmethod
     def _edit_revision(message, update_id: Optional[int]) -> Optional[str]:
