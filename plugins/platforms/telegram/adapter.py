@@ -215,6 +215,7 @@ from plugins.platforms.telegram.telegram_send_errors import LOST, classify_send_
 from plugins.platforms.telegram.telegram_split import (
     REPLY_FILE_MAX_BYTES, reply_message_count, send_reply_document, split_reply_anchor)
 from plugins.platforms.telegram.telegram_typing_gate import claim_ai_action, typing_may_fire
+from plugins.platforms.telegram import telegram_working_ack as _working_ack
 from plugins.platforms.telegram.telegram_voice_mention import admit_media, cache_inbound_voice
 from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note, shared_sender_suffix
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
@@ -3476,6 +3477,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # two concurrent split replies to one chat cannot interleave their chunks (#114396).
         async with self._chat_send_lock(chat_id):
             result = await self._send_text_locked(chat_id, content, reply_to, metadata)
+        _working_ack.note_if_delivered(self, chat_id, result)
         return explain_username_chat_not_found(result, chat_id)  # live sends bypass standalone_send
 
     async def _send_text_locked(
@@ -3622,6 +3624,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             await self._record_sent_text(chat_id, message_id, quotable_text(content))
 
     async def edit_message(
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
+   ) -> SendResult:
+        """Edit a previously sent Telegram message (``_edit_message_body``); a landed edit counts as reply text out."""
+        result = await self._edit_message_body(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+        _working_ack.note_if_delivered(self, chat_id, result)
+        return result
+
+    async def _edit_message_body(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
    ) -> SendResult:
         """Edit a previously sent Telegram message.
@@ -6602,7 +6612,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return await self._set_reaction(chat_id, message_id, None)
 
     async def on_processing_start(self, event: MessageEvent) -> None:
-        """Add an in-progress reaction when message processing begins."""
+        """Arm the one-time working ack, then add an in-progress reaction."""
+        _working_ack.arm(self, event)
         if not self._reactions_enabled():
             return
         chat_id = getattr(event.source, "chat_id", None)
@@ -6613,6 +6624,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction (set_message_reaction
         replaces, not adds); CANCELLED explicitly clears the 👀."""
+        _working_ack.disarm(self, event)
         if not self._reactions_enabled():
             return
         chat_id = getattr(event.source, "chat_id", None)
