@@ -247,6 +247,18 @@ class TelegramApplication(Application):
         # Core handlers live in group 0; the adapter's group-99 observer only watches.
         self._admit_callbacks(handler, observer=group != 0)
 
+    def _readmit_rebound_callbacks(self) -> None:
+        """Re-wrap any handler whose ``callback`` was reassigned after ``add_handler``.
+
+        Plugins that attach from a gc-scanning thread (telegram-approvals, proactive-buttons) point
+        their handler back at their raw function when ``callback is not _on_button``, which strips
+        the wrapper below: their taps then ran unclaimed, logged "matched no core handler" and were
+        never receipted, so a redelivery after a restart would apply the tap twice. Snapshots, since
+        those threads mutate the handler lists while the loop dispatches."""
+        for group, handlers in list(self.handlers.items()):
+            for handler in list(handlers):
+                self._admit_callbacks(handler, observer=group != 0)
+
     def _admit_callbacks(self, handler, observer=False):
         # ConversationHandler has no callback. Keep its identity (including persistence,
         # state transitions and block resolution) and instrument its selected children.
@@ -352,6 +364,7 @@ class TelegramApplication(Application):
         bot_id = self.bot.id
         key = f"{bot_id}:{update.update_id}"
         _load_receipts(self.adapter, bot_id)
+        self._readmit_rebound_callbacks()
         # Dispatch happened even when preparation fails before the group-99 observer.
         self.adapter._updates_dispatched_total += 1
         seen = self.adapter._seen_update_ids

@@ -1187,3 +1187,30 @@ async def test_plugin_group_99_handler_runs_whenever_its_plugin_loaded(monkeypat
         assert seen == [10]
         assert [e.text for e in delivered] == ["hello"]
         assert [call.args[0]["event_type"] for call in platform_events.await_args_list] == ["reaction"]
+
+
+@pytest.mark.asyncio
+async def test_plugin_tap_handler_rebound_after_add_handler_is_still_receipted(monkeypatch, caplog):
+    """Dec 18: telegram-approvals and proactive-buttons attach a group -1 ``CallbackQueryHandler`` and,
+    on their next scan, point ``handler.callback`` back at their raw function (``is not _on_button``),
+    which stripped the admission wrapper. Their taps then stopped dispatch unclaimed: "matched no core
+    handler", no receipt, so a redelivery after a restart would apply the tap again."""
+    import logging as stdlib_logging
+    from telegram.ext import CallbackQueryHandler
+
+    taps = []
+
+    async def on_button(incoming, context):
+        taps.append(incoming.update_id)
+        raise ApplicationHandlerStop
+
+    async with connected(monkeypatch) as (adapter, app, delivered):
+        caplog.set_level(stdlib_logging.INFO, logger="plugins.platforms.telegram.update_admission")
+        handler = CallbackQueryHandler(on_button, pattern=r"^ea:")
+        app.add_handler(handler, group=-1)
+        handler.callback = on_button  # the plugin's rebind
+        await app.process_update(update(app.bot, 30, kind="callback"))
+        await app.process_update(update(app.bot, 30, kind="callback"))  # a redelivery
+        assert taps == [30]
+        assert f"{app.bot.id}:30" in adapter._seen_update_ids
+        assert not [r for r in caplog.records if "matched no core handler" in r.message]
