@@ -69,8 +69,9 @@ class GatewayInboundHooksMixin:
         when its row executes. A row executes at most once (only ``queued`` rows are claimed; a
         lost ``started`` one becomes ``unknown`` and is never replayed), so that is still once. A
         consumed local turn is written to the transcript (message and reply, as a short turn's would
-        be) only when the plugin's result says ``"persist": True``; otherwise nothing is kept, so a
-        plugin may consume a message to keep it out of history."""
+        be) only when the plugin's result says ``"persist": True``; otherwise neither reaches the
+        transcript or the model's history. The admission record keeps the raw input either way, as it
+        does for every local message (committed before execution)."""
         from gateway.run_inbound_consumer import run_post_admission_hook
         from gateway.session_ingress import executing_admission
         if not executing_admission.get():

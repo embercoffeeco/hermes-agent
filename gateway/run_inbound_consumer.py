@@ -13,7 +13,9 @@ runner/session-store handles.
 
 A local viewer's own message (Desktop / Conduit Bot Chat) is offered when its admitted row executes
 (``GatewayInboundHooksMixin._hm_post_admission_consume``). Its consumed message and reply are written
-to the transcript only when the result says ``"persist": True``; otherwise nothing is kept.
+to the transcript (the model's history) only when the result says ``"persist": True``. ``persist`` governs
+only the transcript: the admission record (``session_admissions.payload_json``) keeps the raw input, as it
+does for every local message, since local input is committed before it executes.
 """
 
 from __future__ import annotations
@@ -50,8 +52,9 @@ async def post_admission_result(runner: Any, event: Any, source: Any, session_ke
     """The first ``{"action": "handled", ...}`` result a plugin returned, else None (fail-open).
 
     The result's optional ``"persist": True`` lets a local session keep the consumed message and its
-    reply in the transcript (``_hm_record_consumed_local_turn``); without it nothing is written, so
-    a plugin may consume a message precisely to keep it out of history (a pasted secret)."""
+    reply in the transcript (``_hm_record_consumed_local_turn``); without it neither reaches the
+    transcript or the model's history. The admission record still holds the raw input, as for every
+    local message (it is committed before the row executes)."""
     try:
         async with _routed_scope(runner, source):
             from hermes_cli.lifecycle import ainvoke_hook, has_hook

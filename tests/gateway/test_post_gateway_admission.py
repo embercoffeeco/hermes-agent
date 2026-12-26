@@ -317,15 +317,14 @@ async def test_the_executing_local_turn_reaches_the_hook_through_handle_message(
 
 @pytest.mark.asyncio
 async def test_a_consumed_local_turn_is_kept_out_of_the_transcript_unless_the_plugin_asks():
-    """A plugin may consume a message to keep it out of history (a pasted secret): without
-    ``"persist": True`` nothing is written; the reply is still delivered."""
-    from gateway.run_inbound_hooks import GatewayInboundHooksMixin
-
+    """Without ``"persist": True`` a consumed turn reaches neither the transcript nor the model's history
+    (no agent run reads or writes it); the reply is still delivered. The admission record keeps the
+    raw input, as for every local message: ``persist`` governs only the transcript."""
     _register(lambda **kwargs: {"action": "handled", "reply": "Stored it, not in the chat."})
     runner = _runner()
+    runner.adapters[Platform.LOCAL] = SimpleNamespace(send=AsyncMock())
     store = _Transcript(runner)
-    event = _local_event("my api key is sk-secret")
     with _executing():
-        assert await GatewayInboundHooksMixin._hm_post_admission_consume(
-            runner, event, event.source, "key") == (True, "Stored it, not in the chat.")
+        assert await runner._handle_message(_local_event("my api key is sk-secret")) == "Stored it, not in the chat."
+    runner._handle_message_with_agent.assert_not_awaited()
     assert store.rows == []
