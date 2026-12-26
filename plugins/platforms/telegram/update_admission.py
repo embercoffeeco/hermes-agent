@@ -255,6 +255,9 @@ class TelegramApplication(Application):
         the wrapper below: their taps then ran unclaimed, logged "matched no core handler" and were
         never receipted, so a redelivery after a restart would apply the tap twice. Snapshots, since
         those threads mutate the handler lists while the loop dispatches."""
+        # shortcut: those plugins rebind again after each re-wrap (they compare ``is not _on_button``), so a
+        # rebind landing between this and dispatch still slips through; the plugin-side fix is to compare
+        # ``getattr(callback, "__wrapped__", callback)`` or register via ``ctx.register_platform_handler``.
         for group, handlers in list(self.handlers.items()):
             for handler in list(handlers):
                 self._admit_callbacks(handler, observer=group != 0)

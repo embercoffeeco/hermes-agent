@@ -90,3 +90,25 @@ def test_second_pointing_reply_is_delivered_as_is(agent, monkeypatch):
     result, calls = _run(agent, monkeypatch, ["See above.", "Still: see above."])
     assert len(calls) == 2  # one nudge per turn, never a loop
     assert result["final_response"] == "Still: see above."
+
+
+def test_no_nudge_when_the_pointing_answer_was_already_streamed():
+    ran_tool = [{"role": "user", "content": "q"}, {"role": "tool", "content": "x"}]
+    streamed = SimpleNamespace(platform="telegram", _interim_content_was_streamed=lambda text: True)
+    assert not build_unseen_output_nudge(streamed, "see above", ran_tool)
+
+
+def test_flagged_pair_left_mid_history_is_stripped_at_finalize():
+    from agent.turn_finalizer import _drop_verification_continuation_scaffolding
+
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "see above", "_unseen_output_synthetic": True},
+        {"role": "user", "content": "restate", "_unseen_output_synthetic": True},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "t1"}]},
+        {"role": "tool", "content": "rows", "tool_call_id": "t1"},
+        {"role": "assistant", "content": "Orders 1041 and 1042 failed."},
+    ]
+    _drop_verification_continuation_scaffolding(messages)
+    assert not [m for m in messages if m.get("_unseen_output_synthetic")]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "assistant"]

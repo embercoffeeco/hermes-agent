@@ -56,4 +56,7 @@ def build_unseen_output_nudge(agent: Any, final_response: Any, messages: Iterabl
         return None
     if not refers_to_unseen_output(final_response) or not _turn_called_tool(messages):
         return None
+    streamed = getattr(agent, "_interim_content_was_streamed", None)
+    if callable(streamed) and streamed(final_response):
+        return None  # already on the user's screen as a live draft; a restatement would only repeat it
     return UNSEEN_OUTPUT_NUDGE
