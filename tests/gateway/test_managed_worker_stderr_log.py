@@ -43,9 +43,10 @@ def test_worker_stderr_reaches_a_private_redacted_profile_log(tmp_path, monkeypa
     assert 'Traceback (most recent call last)' in text and 'RuntimeError: provider refused' in text
     assert SECRET not in text and 'QQQQQQQQQQ' not in text
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
-    # The loss warning carries the child's own last stderr line, redacted, on the same line.
+    # The loss warning names the exception class and points at the private log; the line stays there.
     lost = [r.getMessage() for r in caplog.records if 'Managed worker lost' in r.getMessage()]
-    assert lost and 'RuntimeError: provider refused' in lost[0]
+    assert lost and 'RuntimeError' in lost[0] and 'managed-worker.log' in lost[0]
+    assert 'provider refused' not in lost[0]
     assert SECRET not in lost[0] and 'QQQQQQQQQQ' not in lost[0]
 
 
@@ -75,7 +76,7 @@ def test_lost_cause_reads_the_tail_and_waits_for_a_finished_child(tmp_path):
     tail = StderrTail()
     tail.record('ImportError: cannot import name _GEMINI_NATIVE_PROVIDER_NAMES')
     live = SimpleNamespace(stderr_tail=tail, stderr_drain=None, process=SimpleNamespace(poll=lambda: None))
-    assert managed._lost_cause(live) == 'ImportError: cannot import name _GEMINI_NATIVE_PROVIDER_NAMES'
+    assert managed._lost_cause(live) == 'ImportError'
     # An empty tail on a child that has already exited waits for the drain to reach EOF.
     pending = StderrTail()
 
@@ -84,8 +85,38 @@ def test_lost_cause_reads_the_tail_and_waits_for_a_finished_child(tmp_path):
     drain = threading.Thread(target=late_drain)
     drain.start()
     gone = SimpleNamespace(stderr_tail=pending, stderr_drain=drain, process=SimpleNamespace(poll=lambda: 1))
-    assert managed._lost_cause(gone) == 'RuntimeError: bootstrap refused'
+    assert managed._lost_cause(gone) == 'RuntimeError'
     drain.join()
+
+
+def test_lost_cause_never_passes_anything_but_an_exception_class_name():
+    from gateway.session_managed_worker_log import StderrTail
+    for line, expected in [('requests.exceptions.ConnectionError: host=x', 'requests.exceptions.ConnectionError'),
+                           ('user said: my password is hunter2', None), ('ExceptionGroupX: nope', None),
+                           ('KeyError', 'KeyError')]:
+        tail = StderrTail()
+        tail.record(line)
+        worker = SimpleNamespace(stderr_tail=tail, stderr_drain=None, process=SimpleNamespace(poll=lambda: None))
+        assert managed._lost_cause(worker) == expected, line
+
+
+def test_loss_warning_keeps_a_secret_tail_out_of_the_general_log(caplog):
+    from gateway.session_managed_worker_log import StderrTail
+    fake = 'ghp_' + 'Z' * 36  # not shaped like a pattern the redactor knows: only the class name may pass
+    tail = StderrTail()
+    tail.record(f'ValueError: token {fake} for chat "please keep this private"')
+    worker = SimpleNamespace(stderr_tail=tail, stderr_drain=None,
+                             process=SimpleNamespace(poll=lambda: None, pid=4242))
+    authority = SimpleNamespace(profile_id='/home/x/.hermes/profiles/p')
+    with caplog.at_level(logging.DEBUG):
+        managed._warn_lost(authority, worker, 'managed_worker_failed', stopped=False)
+        managed._warn_lost(authority, worker, 'managed_worker_stopped', stopped=True)
+    text = '\n'.join(r.getMessage() for r in caplog.records)
+    assert fake not in text and 'ZZZZZZZZ' not in text and 'keep this private' not in text
+    failed, stopped = [r.getMessage() for r in caplog.records if 'Managed worker lost' in r.getMessage()]
+    assert 'ValueError' in failed and 'pid 4242' in failed and 'managed-worker.log' in failed
+    # A stop or cancellation reads no stderr at all.
+    assert 'ValueError' not in stopped and 'pid 4242' in stopped
 
 
 def test_worker_log_is_bounded_and_scrubs_the_workers_exact_secrets(tmp_path):
