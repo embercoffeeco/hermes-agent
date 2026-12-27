@@ -49,7 +49,7 @@ def hook(monkeypatch):
     return SimpleNamespace(seen=seen, answer=answer)
 
 
-def _run(monkeypatch, text="239 drop", viewer_turn=True, **kwargs):
+def _run(monkeypatch, text="239 drop", viewer_turn=True, staged=True, **kwargs):
     frames, calls = [], []
     monkeypatch.setattr(server, "write_json", lambda frame: frames.append(frame) or True)
     monkeypatch.setattr(server, "_start_usage_ticker", lambda *a: (threading.Event(), SimpleNamespace(join=lambda: None)))
@@ -59,7 +59,8 @@ def _run(monkeypatch, text="239 drop", viewer_turn=True, **kwargs):
         return {"final_response": "model answer", "messages": []}
     agent = SimpleNamespace(session_id="session-key", clear_interrupt=lambda: None, run_conversation=model)
     session = _session(agent=agent, running=True)
-    session["_submit_user_row"] = {"role": "user", "content": text, "_row_id": 7}
+    if staged:
+        session["_submit_user_row"] = {"role": "user", "content": text, "_row_id": 7}
     server._run_prompt_submit("request", "session", session, text, viewer_turn=viewer_turn, **kwargs)
     finals = [f["params"]["payload"] for f in frames if (f.get("params") or {}).get("type") == "message.complete"]
     return session, calls, finals
@@ -72,7 +73,8 @@ def test_a_handled_viewer_message_is_the_reply_and_the_model_never_runs(turn_env
     assert offered["session_key"] == GATEWAY_KEY and offered["platform"] == "local" and offered["source"] == ORIGIN
     assert offered["text"] == "239 drop"
     assert store.appended == [("session-key", "assistant", "#239 Sample row: dropped.")] and store.deactivated == []
-    assert [m["content"] for m in session["history"]] == ["239 drop", "#239 Sample row: dropped."]
+    assert [(m["content"], m.get("_row_id")) for m in session["history"]] == [
+        ("239 drop", 7), ("#239 Sample row: dropped.", 99)]  # row ids: the next turn's adoption will not re-add them
     assert "_submit_user_row" not in session and session["running"] is False
 
 
@@ -143,9 +145,22 @@ def test_a_queued_envelope_keeps_the_mark_only_while_it_is_all_the_viewer_s_text
     from tui_gateway.session_auto_continue import _enqueue_prompt
     session = {"history_lock": threading.Lock()}
     head = _enqueue_prompt(session, "235 drop", None, viewer=True)
-    assert head["viewer_turn"] is True
+    assert head["_viewer_turn"] is True
     _enqueue_prompt(session, "339 tomorrow", None, viewer=True)
-    assert session["queued_prompt"]["viewer_turn"] is True  # merged viewer texts stay his
+    assert session["queued_prompt"]["_viewer_turn"] is True  # merged viewer texts stay his
     _enqueue_prompt(session, "Work update from your workstreams", None)  # a synthesized text merges in
-    assert "viewer_turn" not in session["queued_prompt"]
-    assert "viewer_turn" not in _enqueue_prompt({"history_lock": threading.Lock()}, "235 drop", None)
+    assert "_viewer_turn" not in session["queued_prompt"]
+    assert "_viewer_turn" not in _enqueue_prompt({"history_lock": threading.Lock()}, "235 drop", None)
+
+
+def test_a_queued_turn_with_no_saved_row_gets_its_user_row_written(turn_env, store, hook, monkeypatch):
+    session, calls, _ = _run(monkeypatch, staged=False)
+    assert calls == [] and [a[1] for a in store.appended] == ["user", "assistant"]
+    assert [m["role"] for m in session["history"]] == ["user", "assistant"]
+
+
+def test_voice_mode_speaks_the_handled_reply(turn_env, store, hook, monkeypatch):
+    spoken = []
+    monkeypatch.setattr(server, "_tts_stream_begin", lambda: SimpleNamespace(put=spoken.append))
+    _run(monkeypatch)
+    assert spoken[0] == "#239 Sample row: dropped." and spoken[-1] is None

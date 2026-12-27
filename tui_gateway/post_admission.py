@@ -75,7 +75,7 @@ def settle(session: dict, text: str, handled: dict) -> str:
     reply = handled.get("reply")
     reply = reply if isinstance(reply, str) and reply.strip() else ""
     staged = session.pop("_submit_user_row", None)
-    staged = staged if isinstance(staged, dict) and staged.get("content") == text else None
+    staged = staged if isinstance(staged, dict) else None  # this turn's row (an @-expansion may have rewritten it)
     try:
         from persistence.conversation.messages import NewMessage
         from tui_gateway.session_workdir import _session_db, _submit_row_owner_key
@@ -88,10 +88,14 @@ def settle(session: dict, text: str, handled: dict) -> str:
                 if staged and isinstance(staged.get("_row_id"), int):
                     persistence.messages.deactivate_message(target, staged["_row_id"])
                 return reply
-            entries = [staged or {"role": "user", "content": text}]
-            if reply:
-                persistence.messages.append(target, NewMessage(role="assistant", content=reply))
-                entries.append({"role": "assistant", "content": reply})
+            from agent.context_compressor import _DB_PERSISTED_MARKER
+            if staged is None:  # a queued prompt whose accept-time write failed: write the user row now
+                staged = {"role": "user", "content": text, _DB_PERSISTED_MARKER: True,
+                          "_row_id": persistence.messages.append(target, NewMessage(role="user", content=text))}
+            entries = [staged]
+            if reply:  # the row id marks it as already in history, so the next turn's adoption does not add it again
+                row = persistence.messages.append(target, NewMessage(role="assistant", content=reply))
+                entries.append({"role": "assistant", "content": reply, "_row_id": row, _DB_PERSISTED_MARKER: True})
         with session["history_lock"]:
             session["history"] = list(session.get("history") or []) + entries
             session["history_version"] = int(session.get("history_version", 0)) + 1

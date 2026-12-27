@@ -163,15 +163,15 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
         return None
     # viewer_turn: a client's own prompt.submit; only such a drained turn is offered post_gateway_admission
     queued = {"text": text, "transport": transport, **({"image_paths": image_paths} if image_paths else {}),
-              **({"turn_author": turn_author} if turn_author else {}), **({"viewer_turn": True} if viewer else {})}
+              **({"turn_author": turn_author} if turn_author else {}), **({"_viewer_turn": True} if viewer and text_only else {})}
     existing = session.get("queued_prompt")
     if (existing and text_only and not turn_author and isinstance(existing.get("text"), str)
             and not existing.get("image_paths") and not existing.get("turn_author")
             and not session.get("queued_prompts")):
         prev = existing["text"]
         existing["text"] = f"{prev}\n\n{text}" if prev and text else (prev or text)
-        if not (viewer and existing.get("viewer_turn")):  # merged with a synthesized text: no longer only his
-            existing.pop("viewer_turn", None)
+        if not (viewer and existing.get("_viewer_turn")):  # merged with a synthesized text: no longer only his
+            existing.pop("_viewer_turn", None)
         return existing
     if existing:
         session.setdefault("queued_prompts", []).append(queued)
@@ -508,7 +508,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             session.pop("_submit_user_row", None)
     # The compute-host frame has no author field, so only the inline runner receives it.
     author_kwargs = {"turn_author": queued["turn_author"]} if queued.get("turn_author") else {}
-    if queued.get("viewer_turn") is True and not use_compute_host:
+    if queued.get("_viewer_turn") is True and not use_compute_host:
         author_kwargs["viewer_turn"] = True
     dispatch_failed = False
     try:

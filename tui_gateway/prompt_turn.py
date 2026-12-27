@@ -1216,6 +1216,8 @@ def _run_prompt_submit(
                 hosted=terminal_callback is not None, images=images)
             if handled is not None:  # a plugin answered it: no model call, and no messages for the receipt
                 st.result = {"final_response": post_admission.settle(session, text, handled)}
+                if st.tts_queue is not None and st.result["final_response"]:  # voice mode speaks it like a reply
+                    st.tts_queue.put(st.result["final_response"])
                 status_note = None
             else:
                 _invoke_agent(
