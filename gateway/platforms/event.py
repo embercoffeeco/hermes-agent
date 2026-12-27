@@ -188,6 +188,12 @@ class MessageEvent:
     # The voice model spoke the reply (its own summary): adapters neither read it aloud again
     # (classic auto-TTS would talk over that summary) nor post it unless mirrored.
     voice_reply_consumed: bool = False
+    # Where the text came from, read from the platform's structured fields, never the text (Telegram:
+    # ``{"forwarded": <origin type> or False, "reply", "quote", "external_reply", "via_bot", "quote_or_code",
+    # "attachment_text"}``). None =
+    # the adapter does not record it, so a reader cannot tell typed words from a forward. Appended for
+    # positional compat.
+    origin: Optional[dict[str, Any]] = None
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -322,6 +328,11 @@ class MessageEvent:
         """One turn now answers *other* too: an addressed message wins, then an unknown one."""
         if self.reply_expected is not True and other.reply_expected is not False:
             self.reply_expected = other.reply_expected
+        # Every merge site (text batches, albums, text+photo pairing, busy steer) calls this, so the merged
+        # turn's origin is the union: one forwarded part marks the whole turn, one unknown part unknowns it.
+        if self.origin is not None or other.origin is not None:
+            self.origin = None if self.origin is None or other.origin is None else {
+                k: self.origin.get(k) or other.origin.get(k) or False for k in self.origin.keys() | other.origin.keys()}
 
     def _burst_sender(self) -> Optional[tuple[str, ...]]:
         source = self.source  # duck-typed sources (relay, tests) may omit fields: getattr throughout

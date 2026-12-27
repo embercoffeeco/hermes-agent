@@ -183,7 +183,8 @@ _NON_FINAL_FINISH_REASONS = frozenset({
     "incomplete", "length", "tool_calls", "verification_required", "verify_hook_continue",
     "background_completion_pending", "kanban_terminal_required",
 })
-_INTERIM_ASSISTANT_FLAGS = ("_length_continuation_fragment", "_dropped_toolcall_nudge", "_kanban_stop_synthetic")
+_INTERIM_ASSISTANT_FLAGS = ("_length_continuation_fragment", "_dropped_toolcall_nudge", "_kanban_stop_synthetic",
+                           "_unseen_output_synthetic")
 
 
 def _closes_turn(message: dict[str, Any]) -> bool:

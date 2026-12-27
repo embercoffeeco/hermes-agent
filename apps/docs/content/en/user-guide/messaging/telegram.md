@@ -1573,6 +1573,21 @@ gateway:
 With it off, the bot makes no `sendChatAction` calls at all. Replies, progress messages and
 reactions still work as before.
 
+### Working acknowledgement
+
+When you send the bot a text message in a private chat and no reply text has reached the chat
+20 seconds later, the bot sends one short "On it." for that message. It never does this for
+button taps, scheduled or board work, group chats, or while an approval prompt is waiting. To turn
+it off:
+
+```yaml
+gateway:
+  platforms:
+    telegram:
+      extra:
+        working_ack: false   # default true
+```
+
 ## Per-Channel Prompts
 
 Assign ephemeral system prompts to specific Telegram groups or forum topics. The prompt is injected at runtime on every turn — never persisted to transcript history — so changes take effect immediately.

@@ -737,7 +737,10 @@ def _run_after_agent_ready(
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
         image_paths=hosted_images, terminal_callback=hosted_terminal_callback, turn_author=turn_author,
-        goal_reply=None if display_kind or turn_author or hosted_terminal_callback else text)
+        goal_reply=None if display_kind or turn_author or hosted_terminal_callback else text,
+        # the only client-typed dispatch: post_gateway_admission is offered to nothing else (tui_gateway/post_admission)
+        viewer_turn=(turn_author is None and display_kind is None and hosted_terminal_callback is None
+                     and hosted_images is None))
 
 
 _TRUNCATION_PARAMS = (

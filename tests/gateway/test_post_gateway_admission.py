@@ -200,3 +200,128 @@ async def test_webhook_deliveries_fire_the_hook_once_per_admission_never_on_a_pr
         rows = db._read_all("SELECT request_id FROM session_admissions")
     assert [row["request_id"] for row in rows] == ["d-keep"]
     assert fired == ["d-eat", "d-keep"]
+
+
+def _local_event(text="338 done", internal=False):
+    source = SessionSource(platform=Platform.LOCAL, chat_id="sid-1", user_id="uid:501", chat_type="dm")
+    return MessageEvent(text=text, message_id="adm-1", source=source, internal=internal)
+
+
+class _Transcript:
+    """The async session store facade: one routed session and the rows written to it."""
+
+    def __init__(self, runner, session_id="sid-1"):
+        self.rows, self.session_id, self._store = [], session_id, runner.session_store
+        runner._async_session_store = self  # what ``GatewayRunner.async_session_store`` hands out
+
+    async def lookup_by_session_key(self, _key):
+        return SimpleNamespace(session_id=self.session_id) if self.session_id else None
+
+    async def append_to_transcript(self, session_id, row):
+        self.rows.append((session_id, row["role"], row["content"]))
+
+
+def _executing(viewer=True, finite=False):
+    """The contextvars ``execute_admission`` binds around a claimed row's run."""
+    import contextlib
+
+    import gateway.session_finite as finite_mod
+    import gateway.session_ingress as ingress
+
+    @contextlib.contextmanager
+    def scope():
+        tokens = [(ingress.executing_admission, ingress.executing_admission.set(True)),
+                  (ingress.viewer_turn, ingress.viewer_turn.set(SimpleNamespace() if viewer else None)),
+                  (finite_mod._finite_turn, finite_mod._finite_turn.set(finite))]
+        try:
+            yield
+        finally:
+            for var, token in reversed(tokens):
+                var.reset(token)
+    return scope()
+
+
+@pytest.mark.asyncio
+async def test_a_local_viewer_turn_is_offered_once_at_execution_and_saved_as_a_short_turn():
+    """Desktop / Conduit Bot Chat input has no ingress offer: its row's execution is the one offer.
+    A consumed turn never reaches the agent; its message and reply land in the transcript."""
+    from gateway.run_inbound_hooks import GatewayInboundHooksMixin
+
+    fired = []
+    _register(lambda **kwargs: fired.append(kwargs) or (
+        {"action": "handled", "reply": "#338 done.", "persist": True} if kwargs["text"] == "338 done" else None))
+    runner = _runner()
+    store = _Transcript(runner)
+    event = _local_event()
+    with _executing():
+        assert await GatewayInboundHooksMixin._hm_post_admission_consume(
+            runner, event, event.source, "agent:main:local:dm:sid-1") == (True, "#338 done.")
+        assert await GatewayInboundHooksMixin._hm_post_admission_consume(
+            runner, _local_event("hello"), event.source, "agent:main:local:dm:sid-1") == (False, None)
+    assert [f["platform"] for f in fired] == ["local", "local"]
+    assert fired[0]["source"]["user_id"] == "uid:501" and fired[0]["session_key"] == "agent:main:local:dm:sid-1"
+    # Only the consumed turn is written: the other one is the agent's to persist.
+    assert store.rows == [("sid-1", "user", "338 done"), ("sid-1", "assistant", "#338 done.")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["producer_row", "finite_prompt", "internal", "command", "messaging"])
+async def test_only_a_local_viewers_own_message_is_offered_at_execution(case):
+    """A producer row (automation, cron, a Bot Chat delivery), a ``-z`` prompt, an internal event, a
+    command and a messaging row (offered at ingress) are never offered while they execute."""
+    from gateway.run_inbound_hooks import GatewayInboundHooksMixin
+
+    fired = []
+    _register(lambda **kwargs: fired.append(kwargs) or {"action": "handled", "reply": "taken"})
+    runner = _runner()
+    _Transcript(runner)
+    event = {"internal": _local_event(internal=True), "command": _local_event("/status"),
+             "messaging": _event()}.get(case, _local_event())
+    with _executing(viewer=case != "producer_row", finite=case == "finite_prompt"):
+        assert await GatewayInboundHooksMixin._hm_post_admission_consume(
+            runner, event, event.source, "key") == (False, None)
+    assert fired == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_transcript_write_still_delivers_the_reply():
+    from gateway.run_inbound_hooks import GatewayInboundHooksMixin
+
+    _register(lambda **_kwargs: {"action": "handled", "reply": "#338 done.", "persist": True})
+    runner = _runner()
+    runner._async_session_store = SimpleNamespace(
+        _store=runner.session_store, lookup_by_session_key=AsyncMock(side_effect=OSError("db gone")))
+    event = _local_event()
+    with _executing():
+        assert await GatewayInboundHooksMixin._hm_post_admission_consume(
+            runner, event, event.source, "key") == (True, "#338 done.")
+
+
+@pytest.mark.asyncio
+async def test_the_executing_local_turn_reaches_the_hook_through_handle_message():
+    """The in-slot call site: a consumed Bot Chat turn returns its reply and never runs the agent."""
+    _register(lambda **kwargs: {"action": "handled", "reply": "#338 done.", "persist": True}
+              if kwargs["text"] == "338 done" else None)
+    runner = _runner()
+    runner.adapters[Platform.LOCAL] = SimpleNamespace(send=AsyncMock())
+    store = _Transcript(runner)
+    with _executing():
+        assert await runner._handle_message(_local_event()) == "#338 done."
+        runner._handle_message_with_agent.assert_not_awaited()
+        assert await runner._handle_message(_local_event("what is late?")) == "agent-ok"
+    assert [role for _sid, role, _text in store.rows] == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_a_consumed_local_turn_is_kept_out_of_the_transcript_unless_the_plugin_asks():
+    """Without ``"persist": True`` a consumed turn reaches neither the transcript nor the model's history
+    (no agent run reads or writes it); the reply is still delivered. The admission record keeps the
+    raw input, as for every local message: ``persist`` governs only the transcript."""
+    _register(lambda **kwargs: {"action": "handled", "reply": "Stored it, not in the chat."})
+    runner = _runner()
+    runner.adapters[Platform.LOCAL] = SimpleNamespace(send=AsyncMock())
+    store = _Transcript(runner)
+    with _executing():
+        assert await runner._handle_message(_local_event("my api key is sk-secret")) == "Stored it, not in the chat."
+    runner._handle_message_with_agent.assert_not_awaited()
+    assert store.rows == []

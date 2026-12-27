@@ -160,7 +160,7 @@ def _has_reply_target(display_metadata: object) -> bool:
 def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[str] | None = None,
                     turn_author: dict | None = None,
                     display_metadata: dict | None = None, automatic: bool = False,
-                    goal_resume: str | None = None, hud_turn: bool = False) -> dict | None:
+                    goal_resume: str | None = None, hud_turn: bool = False, viewer: bool = False) -> dict | None:
     """Queue a message for the next turn. Text-only arrivals share a slot and merge losslessly (like the
     consecutive-user merge in ``repair_message_sequence``); image-bearing, authored and quote-reply ones stay
     separate envelopes so attachment chronology, the sender and the reply target survive, as do HUD and app prompts. ``transport`` is
@@ -177,12 +177,14 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     if (text_only and not turn_author and not goal_resume and not _has_reply_target(display_metadata)
             and text.strip() == _ac_inflight_original(session) != ""):
         return None
+    # viewer_turn: a client's own prompt.submit; only such a drained turn is offered post_gateway_admission
     queued = {"text": text, "transport": transport, **({"image_paths": image_paths} if image_paths else {}),
               **({"_automatic": True} if automatic else {}),
               **({"goal_resume": goal_resume} if goal_resume else {}),
               **({"_hud_turn": True} if hud_turn else {}),
               **({"turn_author": turn_author} if turn_author else {}),
-              **({"_queued_display_metadata": dict(display_metadata)} if display_metadata else {})}
+              **({"_queued_display_metadata": dict(display_metadata)} if display_metadata else {}),
+              **({"_viewer_turn": True} if viewer and text_only and not (automatic or goal_resume or hud_turn) else {})}
     existing = session.get("queued_prompt")
     if (existing and text_only and not turn_author and not display_metadata
             and not goal_resume and not existing.get("goal_resume")
@@ -194,6 +196,8 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
             and not session.get("queued_prompts")):
         prev = existing["text"]
         existing["text"] = f"{prev}\n\n{text}" if prev and text else (prev or text)
+        if not (viewer and existing.get("_viewer_turn")):  # merged with a synthesized text: no longer only his
+            existing.pop("_viewer_turn", None)
         return existing
     if existing:
         session.setdefault("queued_prompts", []).append(queued)
@@ -584,7 +588,8 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
             return None
         envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author,
                                    display_metadata=display_metadata, automatic=bool(display_kind), goal_resume=goal_resume,
-                                   hud_turn=hud_turn)
+                                   hud_turn=hud_turn,
+                                   viewer=turn_author is None and display_kind is None)  # prompt.submit's own
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
         if envelope is not None:
@@ -681,6 +686,11 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             session.pop("_submit_user_row", None)
     # The compute-host frame has no author field, so only the inline runner receives it.
     author_kwargs = {"turn_author": batch[0]["turn_author"]} if batch[0].get("turn_author") else {}
+    # Only one viewer envelope drained alone, with no notification folded into its text and with this turn's own
+    # row slotted: a failed re-place leaves the accept-time row where settle cannot reach it.
+    if (len(batch) == 1 and batch[0].get("_viewer_turn") is True and notes is None
+            and not use_compute_host and dispatch_row is not None):
+        author_kwargs["viewer_turn"] = True
     dispatch_failed = accepted = False
     try:
         if not use_compute_host:
