@@ -215,6 +215,7 @@ from plugins.platforms.telegram.telegram_send_errors import LOST, classify_send_
 from plugins.platforms.telegram.telegram_split import (
     REPLY_FILE_MAX_BYTES, reply_message_count, send_reply_document, split_reply_anchor)
 from plugins.platforms.telegram.telegram_typing_gate import claim_ai_action, typing_may_fire
+from plugins.platforms.telegram import telegram_working_ack as _working_ack
 from plugins.platforms.telegram.telegram_voice_mention import admit_media, cache_inbound_voice
 from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note, shared_sender_suffix
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
@@ -353,6 +354,13 @@ _DRAIN_TIMEOUT = 15.0
 # — stop (_UPDATER_STOP_TIMEOUT) + drain (2x_DRAIN_TIMEOUT) + start (_UPDATER_START_TIMEOUT) + max backoff
 # (60s) is ~135s, so 300s is unambiguously stuck. See #66377.
 _POLLING_ERROR_TASK_STUCK_TIMEOUT = 300.0
+# Health-probe deadline for the heartbeat's get_me() / pending-queue probes. Enforced through
+# ``_await_with_thread_deadline``, never ``asyncio.wait_for``: httpcore runs a hung socket close under
+# ``AsyncShieldCancellation``, so ``wait_for`` cancels and then waits for a cancellation that never lands,
+# returning never. One wedged socket therefore killed the heartbeat loop for the life of the process, and
+# with it the wedged-recovery watchdog and the stall watchdog — the adapter stayed alive and deaf until a
+# restart (2026-12-12: 175 minutes of dead inbound, twice, across every Telegram account).
+_HEARTBEAT_PROBE_TIMEOUT = 15.0
 # Slow-cadence re-probe once the reconnect ladder is exhausted. The ladder proves fast retries are
 # useless (the route is down); handing the adapter to the supervisor costs a full gateway restart and
 # an operator. Re-probing every 5 minutes recovers the adapter on its own: stop, drain, restart polling,
@@ -2071,7 +2079,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # healthy transient (an update queued between arrival and the next getUpdates return, sub-second)
         # while fitting probe + re-probe inside one awake window.
         STUCK_CONFIRM_INTERVAL = 30
-        PROBE_TIMEOUT = 15        # seconds before declaring the path dead
+        PROBE_TIMEOUT = _HEARTBEAT_PROBE_TIMEOUT  # seconds before declaring the path dead
         # Wedged-recovery watchdog: note when a recovery task is first seen in-flight and force-escalate
         # if the *same* task object still runs past the stuck timeout.
         # Tracked locally so no _polling_error_task assignment site needs to stamp a timestamp: the
@@ -2120,7 +2128,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 # No get_me() ⇒ not a live polling client (torn down / test double): exit, don't spin.
                 if not callable(getattr(bot, "get_me", None)):
                     return
-                await asyncio.wait_for(bot.get_me(), PROBE_TIMEOUT)
+                # Wall-clock deadline, not wait_for: a get_me() wedged on a shielded socket close would
+                # otherwise hang this loop forever and take the wedged-recovery watchdog with it.
+                await _await_with_thread_deadline(
+                    bot.get_me(), PROBE_TIMEOUT, label="telegram-heartbeat", dump_on_blocked_loop=False)
                 # get_me() refreshes PTB's cached bot user: adopt a BotFather rename before routing on it.
                 self._bot_identity_checked_at = time.monotonic()
                 self._note_bot_username(getattr(bot, "username", None))
@@ -2245,7 +2256,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 reason="polling progress verifier: updater not running")
             return
         try:
-            await asyncio.wait_for(app.bot.get_me(), PROBE_TIMEOUT)
+            # Same wall-clock deadline as the heartbeat: wait_for can never return when the socket close
+            # under the probe is shielded (it cancels, then waits for the cancellation forever).
+            await _await_with_thread_deadline(
+                app.bot.get_me(), PROBE_TIMEOUT, label="telegram-verifier", dump_on_blocked_loop=False)
         except Exception as probe_err:
             if self._verifier_stale(generation, progress):
                 return
@@ -3476,6 +3490,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # two concurrent split replies to one chat cannot interleave their chunks (#114396).
         async with self._chat_send_lock(chat_id):
             result = await self._send_text_locked(chat_id, content, reply_to, metadata)
+        _working_ack.note_if_delivered(self, chat_id, result)
         return explain_username_chat_not_found(result, chat_id)  # live sends bypass standalone_send
 
     async def _send_text_locked(
@@ -3622,6 +3637,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             await self._record_sent_text(chat_id, message_id, quotable_text(content))
 
     async def edit_message(
+        self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
+   ) -> SendResult:
+        """Edit a previously sent Telegram message (``_edit_message_body``); a landed edit counts as reply text out."""
+        result = await self._edit_message_body(chat_id, message_id, content, finalize=finalize, metadata=metadata)
+        _working_ack.note_if_delivered(self, chat_id, result)
+        return result
+
+    async def _edit_message_body(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, metadata: Optional[dict[str, Any]] = None,
    ) -> SendResult:
         """Edit a previously sent Telegram message.
@@ -5457,7 +5480,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if not force and self._bot_identity_is_fresh():
             return
         try:
-            me = await asyncio.wait_for(bot.get_me(), self._BOT_IDENTITY_PROBE_TIMEOUT)
+            # Wall-clock deadline: an identity probe must never stall an inbound turn on a shielded socket.
+            me = await _await_with_thread_deadline(
+                bot.get_me(), self._BOT_IDENTITY_PROBE_TIMEOUT, label="telegram-identity",
+                dump_on_blocked_loop=False)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -6490,6 +6516,26 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 self.name, reply_to_id)
         return reply_to_id, reply_to_text
 
+    # Entity types that mark quoted or pasted text inside a message (origin "quote_or_code").
+    _QUOTE_OR_CODE_ENTITIES = frozenset({"blockquote", "expandable_blockquote", "pre", "code"})
+
+    @classmethod
+    def _message_origin(cls, message: Message) -> dict:
+        """Where the text came from, from Telegram's structured fields only: ``forwarded`` is the forward
+        origin type (user, hidden_user, chat, channel) or False; ``quote_or_code`` marks a blockquote or code
+        span (pasted-looking text). Every value False is still not proof the sender typed the words."""
+        forward = getattr(message, "forward_origin", None)
+        forwarded = str(getattr(forward, "type", None) or "unknown") if forward is not None else False
+        if not forwarded and (getattr(message, "is_automatic_forward", False) or any(
+                getattr(message, a, None) for a in ("forward_from", "forward_from_chat", "forward_sender_name", "forward_date"))):
+            forwarded = "unknown"  # pre-Bot-API-7 fields, in case an older PTB is installed
+        entities = [*(getattr(message, "entities", None) or ()), *(getattr(message, "caption_entities", None) or ())]
+        return {"forwarded": forwarded, "attachment_text": False,  # set by inline_item_text when a file is inlined
+                "quote_or_code": any(str(getattr(e, "type", "")) in cls._QUOTE_OR_CODE_ENTITIES for e in entities),
+                **{k: getattr(message, a, None) is not None for k, a in (
+                    ("reply", "reply_to_message"), ("quote", "quote"), ("external_reply", "external_reply"),
+                    ("via_bot", "via_bot"))}}
+
     def _build_message_event(self, message: Message, msg_type: MessageType, update_id: Optional[int] = None) -> MessageEvent:
         """Build a MessageEvent from a Telegram message. ``update_id`` lets ``/restart`` record the
         triggering offset so the new gateway process advances past it."""
@@ -6533,7 +6579,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             user_id=source.user_id, user_name=source.user_name,
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, auto_skill=topic_skill,
             channel_prompt=group_identity_prompt(self, message, channel_prompt), reply_expected=group_reply_expected(self, message, chat_type),
-            edit_revision=self._edit_revision(message, update_id), timestamp=message.date)
+            edit_revision=self._edit_revision(message, update_id), timestamp=message.date,
+            origin=self._message_origin(message))
 
     @staticmethod
     def _edit_revision(message, update_id: Optional[int]) -> Optional[str]:
@@ -6581,7 +6628,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         return await self._set_reaction(chat_id, message_id, None)
 
     async def on_processing_start(self, event: MessageEvent) -> None:
-        """Add an in-progress reaction when message processing begins."""
+        """Arm the one-time working ack, then add an in-progress reaction."""
+        _working_ack.arm(self, event)
         if not self._reactions_enabled():
             return
         chat_id = getattr(event.source, "chat_id", None)
@@ -6592,6 +6640,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction (set_message_reaction
         replaces, not adds); CANCELLED explicitly clears the 👀."""
+        _working_ack.disarm(self, event)
         if not self._reactions_enabled():
             return
         chat_id = getattr(event.source, "chat_id", None)

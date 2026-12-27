@@ -182,6 +182,8 @@ class ManagedWorker:
         self._frames = deque()
         self._arrived = None
         self.stderr_drain = None
+        # The child's last stderr line, redacted, so a loss warning can carry its cause.
+        self.stderr_tail = None
         # Exact secrets this worker was handed; the stderr sink scrubs them besides the patterns.
         self.secrets = []
 
@@ -242,9 +244,11 @@ class ManagedWorker:
         """Route the child's stderr (its tracebacks and redirected prints) into the profile's
         bounded, redacted, private log instead of discarding it."""
         from agent.memory_provider import spawn_context_thread
-        from gateway.session_managed_worker_log import drain_worker_stderr
+        from gateway.session_managed_worker_log import StderrTail, drain_worker_stderr
+        self.stderr_tail = StderrTail()
         self.stderr_drain = spawn_context_thread(drain_worker_stderr, name='managed-stderr-drain',
-                                                 args=(self.process.stderr, path, self.process.pid, lambda: self.secrets))
+                                                 args=(self.process.stderr, path, self.process.pid, lambda: self.secrets,
+                                                       self.stderr_tail))
         self.stderr_drain.start()
 
     def control(self, frame):
@@ -684,6 +688,26 @@ async def _finalize_managed_refusal(authority, session_id, accepted):
             session_id, None, accepted.get('refused_turn_boundary_row_id'))
 
 
+def _lost_cause(worker):
+    """The child's own last stderr line for the loss warning, or None when it never wrote one.
+
+    The frame that reports the failure can reach the owner before the drain thread has read the
+    child's traceback, so an empty tail gets a short join; a child that has exited gets a longer
+    one. Both are bounded, and neither may turn into the loss itself."""
+    with suppress(Exception):
+        tail = getattr(worker, 'stderr_tail', None)
+        if tail is None:
+            return None
+        if tail.last() is None:
+            drain = getattr(worker, 'stderr_drain', None)
+            if drain is not None:
+                drain.join(timeout=.5)
+                if tail.last() is None and worker.process.poll() is not None:
+                    drain.join(timeout=2)
+        return tail.last()
+    return None
+
+
 async def execute_managed(authority, ref, row, policy):
     from gateway.run_turn_progress import publish_worker_tool_event
     # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
@@ -771,7 +795,13 @@ async def execute_managed(authority, ref, row, policy):
         import logging
         from storage_user_copy import error_type_name
         reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
-        logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
+        # The child's own last stderr line rides on the warning: "managed_worker_failed" alone
+        # names no cause and costs an hour of reading logs around it.
+        cause = _lost_cause(worker)
+        if cause:
+            logging.getLogger(__name__).warning('Managed worker lost: %s (%s)', reason, cause)
+        else:
+            logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
         if scope is None:
             if isinstance(exc, asyncio.CancelledError) or (
                     isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):

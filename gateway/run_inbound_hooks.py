@@ -16,6 +16,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from typing import Optional, Tuple
 
 from agent.i18n import t
@@ -62,14 +63,58 @@ class GatewayInboundHooksMixin:
     ) -> tuple[bool, Optional[str]]:
         """``post_gateway_admission`` exactly once per inbound message: ``(consumed, reply)``.
 
-        Never while an admitted row EXECUTES (first run or restart replay): the authority path
-        already offered the message at ingress, before its commit, so a consumed message is never
-        admitted and an admitted one is never offered twice."""
-        from gateway.session_ingress import executing_admission
-        if executing_admission.get():
-            return False, None
+        A messaging message is offered at ingress, before its commit, so a consumed one is never
+        admitted and its row's execution never offers it again. A local viewer's own message
+        (Desktop / Conduit Bot Chat, ``session.submit``) has no ingress offer: it is offered here,
+        when its row executes. A row executes at most once (only ``queued`` rows are claimed; a
+        lost ``started`` one becomes ``unknown`` and is never replayed), so that is still once. A
+        consumed local turn is written to the transcript (message and reply, as a short turn's would
+        be) only when the plugin's result says ``"persist": True``; otherwise neither reaches the
+        transcript or the model's history. The admission record keeps the raw input either way, as it
+        does for every local message (committed before execution)."""
         from gateway.run_inbound_consumer import run_post_admission_hook
-        return await run_post_admission_hook(self, event, source, session_key)
+        from gateway.session_ingress import executing_admission
+        if not executing_admission.get():
+            return await run_post_admission_hook(self, event, source, session_key)
+        if not self._hm_offers_local_admission(event, source):
+            return False, None
+        from gateway.run_inbound_consumer import post_admission_result
+        handled = await post_admission_result(self, event, source, session_key)
+        if handled is None:
+            return False, None
+        reply = handled.get("reply")
+        reply = reply if isinstance(reply, str) and reply.strip() else None
+        if handled.get("persist") is True:
+            await self._hm_record_consumed_local_turn(event, session_key, reply)
+        return True, reply
+
+    @staticmethod
+    def _hm_offers_local_admission(event: MessageEvent, source: SessionSource) -> bool:
+        """A typed (or Conduit-sent) message of a local session's viewer: not a producer row
+        (automation, cron, hosted room), a command, an internal event or a finite ``-z`` prompt,
+        whose exit code is the only verdict a script reads."""
+        from gateway.config import Platform
+        from gateway.session_finite import finite_turn_required
+        from gateway.session_ingress import viewer_turn
+        return (source.platform == Platform.LOCAL and viewer_turn.get() is not None
+                and not event.internal and not event.get_command() and not finite_turn_required())
+
+    async def _hm_record_consumed_local_turn(self, event: MessageEvent, session_key: str, reply) -> None:
+        """Write the consumed message and its reply into the session's transcript. Fail-open: the
+        reply is still delivered when the write fails (it is logged)."""
+        try:
+            entry = await self.async_session_store.lookup_by_session_key(session_key)
+            if entry is None:
+                logger.warning("post_gateway_admission: no session for %s; consumed turn not saved", session_key)
+                return
+            ts = time.time()
+            await self.async_session_store.append_to_transcript(
+                entry.session_id, {"role": "user", "content": event.text or "", "timestamp": ts})
+            if reply:
+                await self.async_session_store.append_to_transcript(
+                    entry.session_id, {"role": "assistant", "content": reply, "timestamp": ts})
+        except Exception:  # health: allow BLE001 -- a transcript write must never cost the user the reply
+            logger.warning("post_gateway_admission: consumed turn not saved for %s", session_key, exc_info=True)
 
     async def _hm_pre_gateway_dispatch_hook(
         self, event: MessageEvent, source: SessionSource
@@ -116,9 +161,9 @@ class GatewayInboundHooksMixin:
                         # Its observer closes the hooks using this exact event. Replacing it loses
                         # the process-local admission handle assigned after this hook returns.
                         _carry_replied_voice_answer(event, event, _new_text)
-                        event.text = _new_text
+                        event.text, event.origin = _new_text, None  # hook text is not the sender's own words
                     else:
-                        rewritten = dataclasses.replace(event, text=_new_text)
+                        rewritten = dataclasses.replace(event, text=_new_text, origin=None)
                         carry_callback(event, rewritten)
                         rewritten._rewritten_from = event  # accept_interrupt reaches the adapter's event
                         _carry_replied_voice_answer(event, rewritten, _new_text)

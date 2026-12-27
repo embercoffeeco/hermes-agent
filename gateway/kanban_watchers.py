@@ -36,6 +36,50 @@ _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
 
+#: Respawn-guard reasons that hold a card back by design: ``active_pr`` (a PR
+#: URL in a recent comment, so a respawn would open a duplicate) and
+#: ``recent_success`` (the card finished inside the guard window). A tick whose
+#: only holds are these is correctly idle, not a broken dispatcher.
+_DELIBERATE_HOLD_REASONS = frozenset({"active_pr", "recent_success"})
+
+
+def _holds_are_deliberate(results: Any) -> bool:
+    """True when every hold in this tick was a deliberate respawn guard.
+
+    A tick with no hold at all is ``False``: ready work that spawned nothing and
+    was held back by nothing is exactly the fault the "dispatcher stuck" warning
+    exists to report. ``blocker_auth``, ``rate_limited``, ``skipped_locked``,
+    memory pressure and unassigned ready work are faults or operator items, so
+    each of them keeps the counter climbing.
+    """
+    reasons: list[str] = []
+    for item in results or []:
+        # ``tick_once`` returns ``(board_slug, DispatchResult)`` pairs; a bare
+        # DispatchResult is accepted too so the helper stays easy to test.
+        res = item[1] if isinstance(item, tuple) else item
+        if res is None:
+            continue
+        if (res.skipped_unassigned or res.rate_limited or res.skipped_locked
+                or res.memory_pressure):
+            return False
+        reasons.extend(reason for _task_id, reason in res.respawn_guarded)
+    return bool(reasons) and set(reasons) <= _DELIBERATE_HOLD_REASONS
+
+
+def _next_bad_ticks(bad_ticks: int, *, ready_pending: bool, any_spawned: bool,
+                    results: Any) -> int:
+    """The stuck counter after one dispatcher tick.
+
+    Zero when the tick spawned, when nothing was ready, or when the only thing
+    holding ready work back was a deliberate respawn guard; otherwise one more
+    than before. The warning fires only at ``bad_ticks >= _HEALTH_WINDOW``, so a
+    card parked on its own open PR no longer buries a real dispatcher fault
+    under a warning every five minutes.
+    """
+    if not ready_pending or any_spawned:
+        return 0
+    return 0 if _holds_are_deliberate(results) else bad_ticks + 1
+
 
 class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
@@ -308,7 +352,12 @@ class GatewayKanbanWatchersMixin:
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
                     ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
+                    bad_ticks = _next_bad_ticks(
+                        bad_ticks,
+                        ready_pending=bool(ready_pending),
+                        any_spawned=bool(any_spawned),
+                        results=results,
+                    )
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))

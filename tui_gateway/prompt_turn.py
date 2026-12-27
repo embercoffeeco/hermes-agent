@@ -1146,7 +1146,7 @@ def _run_prompt_submit(
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
-    turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
+    turn_author: dict | None = None, report_ownership_refusal: bool = True, viewer_turn: bool = False) -> bool:
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by
@@ -1210,11 +1210,24 @@ def _run_prompt_submit(
                     st.receipt_committed = True
                 return
             prompt, run_message, cols, streamer = prepared
-            _invoke_agent(
-                sid, session, st, prompt, run_message, streamer, images, display_kind,
-                display_metadata, turn_author, text)
-            status_note = _absorb_turn_result(
-                sid, session, st, text, display_kind, display_metadata)
+            from tui_gateway import post_admission
+            handled = post_admission.offer(
+                session, text, viewer_turn=viewer_turn, display_kind=display_kind, turn_author=turn_author,
+                hosted=terminal_callback is not None, images=images)
+            if handled is not None:  # a plugin answered it: no model call, and no messages for the receipt
+                st.result = {"final_response": post_admission.settle(session, text, handled)}
+                spoken = st.result["final_response"]
+                if _is_bot_mode_session(session):  # a silence marker is never spoken, as on the model stream
+                    spoken = _bot_mode_delivery_text(spoken, successful=True)
+                if st.tts_queue is not None and spoken:  # voice mode speaks it like a reply
+                    st.tts_queue.put(spoken)
+                status_note = None
+            else:
+                _invoke_agent(
+                    sid, session, st, prompt, run_message, streamer, images, display_kind,
+                    display_metadata, turn_author, text)
+                status_note = _absorb_turn_result(
+                    sid, session, st, text, display_kind, display_metadata)
             payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
             if status == "complete":
                 # Before message.complete: the desktop re-reads the sign-in offer on that event.

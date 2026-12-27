@@ -67,7 +67,12 @@ class TelegramPendingProbeMixin:
         if not callable(get_webhook_info):
             return False
         try:
-            info = await asyncio.wait_for(get_webhook_info(), probe_timeout)  # type: ignore[arg-type]
+            # Wall-clock deadline (adapter helper), not asyncio.wait_for: a shielded socket close makes
+            # wait_for wait for its own cancellation forever, which would hang the heartbeat loop and the
+            # wedged-recovery watchdog it carries.
+            from plugins.platforms.telegram.adapter import _await_with_thread_deadline
+            info = await _await_with_thread_deadline(
+                get_webhook_info(), probe_timeout, label="telegram-pending-probe", dump_on_blocked_loop=False)
         except (TimeoutError, OSError):
             return False  # connectivity symptom for the get_me() path, not a stuck-queue signal
         pending = int(getattr(info, "pending_update_count", 0) or 0)

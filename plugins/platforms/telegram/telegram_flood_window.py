@@ -117,6 +117,7 @@ async def send_draft(adapter: Any, chat_id: str, draft_id: int, content: str, me
         _TEXT_SEND_DEADLINE, _await_with_thread_deadline, _redact_telegram_error_text, normalize_telegram_chat_id, utf16_len)
     if not adapter._bot:
         return SendResult(success=False, error="not_connected")
+    from plugins.platforms.telegram.telegram_working_ack import note_text_out  # only a frame Telegram accepted counts
     from telegram.constants import ParseMode  # not the adapter's: a lazy PTB install rebinds only the gateway's copy
     # A frame inside the chat's flood window is skipped (#107612): the next frame or the final send supersedes it.
     if (skipped := skipped_draft(adapter, chat_id)) is not None:
@@ -127,6 +128,7 @@ async def send_draft(adapter: Any, chat_id: str, draft_id: int, content: str, me
         if (over := _over_budget(adapter, chat_id)) is not None:
             return over
         if await adapter._try_send_rich_draft(chat_id, draft_id, content, metadata):
+            note_text_out(adapter, chat_id)
             return SendResult(success=True, message_id=None)
     if (skipped := skipped_draft(adapter, chat_id)) is not None:  # the rich frame was refused with retry_after
         return skipped
@@ -160,6 +162,7 @@ async def send_draft(adapter: Any, chat_id: str, draft_id: int, content: str, me
         try:
             if await _await_with_thread_deadline(
                 adapter._bot.send_message_draft(**kwargs), timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False):
+                note_text_out(adapter, chat_id)
                 return SendResult(success=True, message_id=None)
             return SendResult(success=False, error="draft_rejected")
         except Exception as e:  # health: allow BLE001 -- draft boundary (moved from adapter.py): any failure falls back to edit streaming
