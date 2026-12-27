@@ -49,7 +49,7 @@ def hook(monkeypatch):
     return SimpleNamespace(seen=seen, answer=answer)
 
 
-def _run(monkeypatch, text="239 drop", **kwargs):
+def _run(monkeypatch, text="239 drop", viewer_turn=True, **kwargs):
     frames, calls = [], []
     monkeypatch.setattr(server, "write_json", lambda frame: frames.append(frame) or True)
     monkeypatch.setattr(server, "_start_usage_ticker", lambda *a: (threading.Event(), SimpleNamespace(join=lambda: None)))
@@ -60,7 +60,7 @@ def _run(monkeypatch, text="239 drop", **kwargs):
     agent = SimpleNamespace(session_id="session-key", clear_interrupt=lambda: None, run_conversation=model)
     session = _session(agent=agent, running=True)
     session["_submit_user_row"] = {"role": "user", "content": text, "_row_id": 7}
-    server._run_prompt_submit("request", "session", session, text, **kwargs)
+    server._run_prompt_submit("request", "session", session, text, viewer_turn=viewer_turn, **kwargs)
     finals = [f["params"]["payload"] for f in frames if (f.get("params") or {}).get("type") == "message.complete"]
     return session, calls, finals
 
@@ -118,3 +118,34 @@ def test_a_failing_hook_runs_the_model(turn_env, store, monkeypatch):
     monkeypatch.setitem(manager._hooks, HOOK, [boom])
     _, calls, finals = _run(monkeypatch)
     assert calls == ["239 drop"] and finals[0]["text"] == "model answer"
+
+
+@pytest.mark.parametrize("text", ["235 drop", "Work update from your workstreams: 235 drop"])
+def test_a_synthesized_turn_is_never_offered_whatever_its_text(turn_env, store, hook, monkeypatch, text):
+    """A workstream update, kanban, heartbeat, loop or goal turn calls _run_prompt_submit with no
+    viewer_turn: only the client's own prompt.submit sets it."""
+    _, calls, finals = _run(monkeypatch, text, viewer_turn=False)
+    assert hook.seen == [] and calls == [text] and finals[0]["text"] == "model answer"
+
+
+def test_only_the_client_prompt_submit_dispatch_marks_a_viewer_turn(monkeypatch):
+    seen = []  # method bodies run on server.py's globals (method_ctx.bind_module)
+    monkeypatch.setattr(server, "_wait_agent_for_prompt", lambda *a: None)
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda *a, **kw: seen.append(kw["viewer_turn"]))
+    session = {"history_lock": threading.Lock(), "running": True}
+    for author, kind, hosted in ((None, None, None), ({"id": "bot:x"}, None, None), (None, "hidden", None),
+                                 (None, None, lambda r: None)):
+        server._run_after_agent_ready("r", "s", session, "235 drop", kind, None, hosted, author)
+    assert seen == [True, False, False, False]
+
+
+def test_a_queued_envelope_keeps_the_mark_only_while_it_is_all_the_viewer_s_text():
+    from tui_gateway.session_auto_continue import _enqueue_prompt
+    session = {"history_lock": threading.Lock()}
+    head = _enqueue_prompt(session, "235 drop", None, viewer=True)
+    assert head["viewer_turn"] is True
+    _enqueue_prompt(session, "339 tomorrow", None, viewer=True)
+    assert session["queued_prompt"]["viewer_turn"] is True  # merged viewer texts stay his
+    _enqueue_prompt(session, "Work update from your workstreams", None)  # a synthesized text merges in
+    assert "viewer_turn" not in session["queued_prompt"]
+    assert "viewer_turn" not in _enqueue_prompt({"history_lock": threading.Lock()}, "235 drop", None)

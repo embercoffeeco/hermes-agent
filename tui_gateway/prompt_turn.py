@@ -1146,7 +1146,7 @@ def _run_prompt_submit(
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
-    turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
+    turn_author: dict | None = None, report_ownership_refusal: bool = True, viewer_turn: bool = False) -> bool:
     # Every dispatch binds the session's own row (session_key, real source) before the turn writes:
     # the synthesized turns that enter here directly (crash auto-continue, queued-prompt drain,
     # wake-ups) bypass prompt.submit's persist, and a row-less turn is otherwise materialized by
@@ -1212,7 +1212,7 @@ def _run_prompt_submit(
             prompt, run_message, cols, streamer = prepared
             from tui_gateway import post_admission
             handled = post_admission.offer(
-                session, text, display_kind=display_kind, turn_author=turn_author,
+                session, text, viewer_turn=viewer_turn, display_kind=display_kind, turn_author=turn_author,
                 hosted=terminal_callback is not None, images=images)
             if handled is not None:  # a plugin answered it: no model call, and no messages for the receipt
                 st.result = {"final_response": post_admission.settle(session, text, handled)}

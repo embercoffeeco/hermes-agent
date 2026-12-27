@@ -3,7 +3,8 @@
 The gateway offers the hook to a local viewer's turn when its admitted row executes
 (``gateway/run_inbound_hooks.py``). A Desktop or Conduit chat bound to this backend never takes that
 path: ``prompt.submit`` runs the turn here. So the turn body offers it once, after the turn's scopes
-are bound and before the model runs, with the same exclusions: no producer or relayed turn (a
+are bound and before the model runs, only to a turn the client's own ``prompt.submit`` started
+(``viewer_turn``; every synthesized caller leaves it False), with the same exclusions: no producer or relayed turn (a
 ``turn_author``, a typed ``display_kind``, a hosted submit), no command, no images, no finite ``-z``
 prompt, and only a chat whose stored origin is a local session. The payload names that stored origin
 and the row's gateway ``session_key``, the identity the gateway path passes, never anything a client
@@ -39,10 +40,12 @@ def _origin(session: dict) -> Optional[tuple[str, dict]]:
     return key, origin
 
 
-def offer(session: dict, text: Any, *, display_kind: Optional[str], turn_author: Any,
+def offer(session: dict, text: Any, *, viewer_turn: bool, display_kind: Optional[str], turn_author: Any,
           hosted: bool, images: list) -> Optional[dict]:
-    """The first ``{"action": "handled"}`` result for this viewer's own message, else None."""
-    if display_kind or turn_author is not None or hosted or images:
+    """The first ``{"action": "handled"}`` result for this viewer's own message, else None. ``viewer_turn`` is the
+    positive signal: only a client's own ``prompt.submit`` (or its queued envelope) sets it, so a synthesized turn
+    (kanban, heartbeat, loop, goal, a workstream update, a wake-up) is never offered, whatever its text."""
+    if viewer_turn is not True or display_kind or turn_author is not None or hosted or images:
         return None
     if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("/"):
         return None
