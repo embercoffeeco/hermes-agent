@@ -90,10 +90,13 @@ def settle(session: dict, text: str, handled: dict) -> str:
         with _store(session) as persistence:
             if persistence is None:
                 return reply
-            target = server._submit_row_owner_key(staged, session) if staged else session["session_key"]
+            # the live session, after any compression rotation, as the ordinary turn writes it
+            target = server._submit_row_owner_key(staged, session) if staged else server._submit_row_target_key(session)
             if handled.get("persist") is not True:
-                if staged and isinstance(staged.get("_row_id"), int):
-                    persistence.messages.deactivate_message(target, staged["_row_id"])
+                if staged and isinstance(staged.get("_row_id"), int):  # a compaction may have cloned the row
+                    live_id = persistence.messages.resolve_active_row_id(target, staged["_row_id"])
+                    if live_id is not None:
+                        persistence.messages.deactivate_message(target, live_id)
                 return reply
             from agent.context_compressor import _DB_PERSISTED_MARKER
             if staged is None:  # a queued prompt whose accept-time write failed: write the user row now

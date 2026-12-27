@@ -21,12 +21,13 @@ GATEWAY_KEY = "agent:main:local:dm:sid-1"
 
 class _Store:
     def __init__(self, origin=ORIGIN):
-        self.origin, self.appended, self.deactivated = origin, [], []
+        self.origin, self.appended, self.deactivated, self.clones = origin, [], [], {}
         self.sessions = SimpleNamespace(get=lambda key: SimpleNamespace(origin=self.origin, session_key=GATEWAY_KEY)
                                         if key == "session-key" else None)
         self.messages = SimpleNamespace(
             append=lambda key, message: self.appended.append((key, message.role, message.content)) or 99,
-            deactivate_message=lambda key, row: self.deactivated.append((key, row)) or True)
+            deactivate_message=lambda key, row: self.deactivated.append((key, row)) or True,
+            resolve_active_row_id=lambda key, row: self.clones.get(row, row))
 
 
 @pytest.fixture()
@@ -179,3 +180,10 @@ def test_the_store_is_reached_through_the_server_bound_helpers(store, hook, monk
     handled = post_admission.offer(session, "239 drop", viewer_turn=True, display_kind=None, turn_author=None,
                                    hosted=False, images=[])
     assert handled == {"action": "handled", "reply": "ok"} and hook2[0]["session_key"] == GATEWAY_KEY
+
+
+def test_without_persist_the_live_clone_of_the_submit_row_is_retired(turn_env, store, hook, monkeypatch):
+    hook.answer["value"] = {"action": "handled", "reply": "ok"}
+    store.clones[7] = 15  # another writer's compaction cloned row 7 as 15 and archived 7
+    _run(monkeypatch)
+    assert store.deactivated == [("session-key", 15)]
