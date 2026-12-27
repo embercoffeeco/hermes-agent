@@ -199,3 +199,12 @@ def test_a_drained_viewer_envelope_is_offered_only_with_its_row_slotted(monkeypa
     session = _session(running=False, queued_prompt={"text": "235 drop", "transport": None, "_viewer_turn": True})
     server._drain_queued_prompt("r", "sid", session)
     assert seen == [True if replaced else None]
+
+
+def test_a_bot_chat_silence_marker_is_never_spoken(turn_env, store, hook, monkeypatch):
+    spoken = []
+    hook.answer["value"] = {"action": "handled", "reply": "NO_REPLY", "persist": True}
+    monkeypatch.setattr(server, "_tts_stream_begin", lambda: SimpleNamespace(put=spoken.append))
+    monkeypatch.setattr(server, "_is_bot_mode_session", lambda session: True)
+    _run(monkeypatch)
+    assert spoken == [None]  # only the end-of-text sentinel

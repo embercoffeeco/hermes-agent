@@ -1216,8 +1216,11 @@ def _run_prompt_submit(
                 hosted=terminal_callback is not None, images=images)
             if handled is not None:  # a plugin answered it: no model call, and no messages for the receipt
                 st.result = {"final_response": post_admission.settle(session, text, handled)}
-                if st.tts_queue is not None and st.result["final_response"]:  # voice mode speaks it like a reply
-                    st.tts_queue.put(st.result["final_response"])
+                spoken = st.result["final_response"]
+                if _is_bot_mode_session(session):  # a silence marker is never spoken, as on the model stream
+                    spoken = _bot_mode_delivery_text(spoken, successful=True)
+                if st.tts_queue is not None and spoken:  # voice mode speaks it like a reply
+                    st.tts_queue.put(spoken)
                 status_note = None
             else:
                 _invoke_agent(
