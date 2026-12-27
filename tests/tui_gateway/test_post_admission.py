@@ -5,15 +5,14 @@ registered on the active home's plugin manager, as ``ctx.register_hook`` stores 
 that holds this session's row: its gateway ``session_key`` and stored local origin.
 """
 
+import contextlib
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-import tui_gateway.session_workdir as workdir
-import tui_gateway.store_handles as handles
 from tests.tui_gateway.test_auto_continue import _session, marker_home, turn_env
-from tui_gateway import server
+from tui_gateway import post_admission, server
 
 HOOK = "post_gateway_admission"
 ORIGIN = {"platform": "local", "chat_id": "sid-1", "chat_type": "dm", "user_id": "uid:501"}
@@ -34,8 +33,7 @@ class _Store:
 def store(monkeypatch):
     s = _Store()
     import contextlib
-    monkeypatch.setattr(workdir, "_session_db", lambda session: contextlib.nullcontext(object()))
-    monkeypatch.setattr(handles, "_persistence_for", lambda db: contextlib.nullcontext(s))
+    monkeypatch.setattr(post_admission, "_store", lambda session: contextlib.nullcontext(s))
     return s
 
 
@@ -164,3 +162,20 @@ def test_voice_mode_speaks_the_handled_reply(turn_env, store, hook, monkeypatch)
     monkeypatch.setattr(server, "_tts_stream_begin", lambda: SimpleNamespace(put=spoken.append))
     _run(monkeypatch)
     assert spoken[0] == "#239 Sample row: dropped." and spoken[-1] is None
+
+
+def test_the_store_is_reached_through_the_server_bound_helpers(store, hook, monkeypatch):
+    """The live check found it: the session_workdir originals have no _get_db until server.py binds them, so an
+    import of those failed open on every tap. Only the store handle is faked here; the helpers are the real ones."""
+    monkeypatch.undo()  # drop the _store fake: the real helpers run
+    hook2 = []
+    from hermes_cli.plugins import get_plugin_manager
+    manager = get_plugin_manager()
+    manager._discovered = True
+    monkeypatch.setitem(manager._hooks, HOOK, [lambda **kw: hook2.append(kw) or {"action": "handled", "reply": "ok"}])
+    monkeypatch.setattr(server, "_get_db", lambda: store)
+    monkeypatch.setattr(server, "_is_handle", lambda db: db is store)
+    session = {"session_key": "session-key", "history": [], "history_lock": threading.Lock()}
+    handled = post_admission.offer(session, "239 drop", viewer_turn=True, display_kind=None, turn_author=None,
+                                   hosted=False, images=[])
+    assert handled == {"action": "handled", "reply": "ok"} and hook2[0]["session_key"] == GATEWAY_KEY

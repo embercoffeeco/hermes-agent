@@ -19,6 +19,7 @@ its text in the store, as the gateway path's admission record does.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any, Optional
 
@@ -27,11 +28,18 @@ logger = logging.getLogger(__name__)
 HOOK = "post_gateway_admission"
 
 
+@contextlib.contextmanager
+def _store(session: dict):
+    """This session's store (None when unavailable), through the helpers as server.py binds them: the module
+    originals have no ``_get_db`` (method_ctx.bind_module)."""
+    from tui_gateway import server
+    with server._session_db(session) as db, server._persistence_for(db) as persistence:
+        yield persistence
+
+
 def _origin(session: dict) -> Optional[tuple[str, dict]]:
     """``(gateway session_key, origin)`` from this session's stored row, when its origin is local."""
-    from tui_gateway.session_workdir import _session_db
-    from tui_gateway.store_handles import _persistence_for
-    with _session_db(session) as db, _persistence_for(db) as persistence:
+    with _store(session) as persistence:
         record = persistence.sessions.get(session["session_key"]) if persistence is not None else None
     origin = dict(getattr(record, "origin", None) or {})
     key = getattr(record, "session_key", None)
@@ -78,12 +86,11 @@ def settle(session: dict, text: str, handled: dict) -> str:
     staged = staged if isinstance(staged, dict) else None  # this turn's row (an @-expansion may have rewritten it)
     try:
         from persistence.conversation.messages import NewMessage
-        from tui_gateway.session_workdir import _session_db, _submit_row_owner_key
-        from tui_gateway.store_handles import _persistence_for
-        with _session_db(session) as db, _persistence_for(db) as persistence:
+        from tui_gateway import server
+        with _store(session) as persistence:
             if persistence is None:
                 return reply
-            target = _submit_row_owner_key(staged, session) if staged else session["session_key"]
+            target = server._submit_row_owner_key(staged, session) if staged else session["session_key"]
             if handled.get("persist") is not True:
                 if staged and isinstance(staged.get("_row_id"), int):
                     persistence.messages.deactivate_message(target, staged["_row_id"])
