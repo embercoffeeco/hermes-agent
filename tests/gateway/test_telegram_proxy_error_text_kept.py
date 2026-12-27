@@ -35,6 +35,18 @@ async def _until_fatal(adapter):
     raise AssertionError("recovery ladder never went fatal")
 
 
+async def _until_reprobe(adapter):
+    """Ember: the network ladder's last step re-probes polling instead of going fatal."""
+    for _ in range(2000):
+        task = getattr(adapter, "_polling_reprobe_task", None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("network ladder never started the re-probe")
+
+
 def _ladder_patches(adapter):
     return (patch.object(adapter, "_stop_updater_or_go_fatal", AsyncMock(return_value=True)),
             patch.object(adapter, "_drain_polling_connections", AsyncMock()),
@@ -50,8 +62,8 @@ async def _run_ladders(tg, adapter):
         with p1, p2, p3, p4:
             # network-retry, reconnect-failed, network-final
             await adapter._handle_polling_network_error(ConnectionError(DETAIL))
-            await _until_fatal(adapter)
-            adapter._fatal_error_code = adapter._fatal_error_message = None
+            await _until_reprobe(adapter)
+            assert not adapter.has_fatal_error
             # conflict-retry, conflict-final
             await adapter._handle_polling_conflict(ConnectionError(DETAIL))
             await _until_fatal(adapter)
