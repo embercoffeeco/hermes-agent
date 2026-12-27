@@ -216,3 +216,9 @@ def test_a_persisted_turn_carries_the_live_clone_id(turn_env, store, hook, monke
     store.clones[7] = 15
     session, _, _ = _run(monkeypatch)
     assert session["history"][0]["_row_id"] == 15
+
+
+def test_a_persisted_turn_whose_row_was_archived_writes_it_again(turn_env, store, hook, monkeypatch):
+    store.clones[7] = None  # a compaction archived row 7 with no live copy
+    session, _, _ = _run(monkeypatch)
+    assert [a[1] for a in store.appended] == ["user", "assistant"] and session["history"][0]["_row_id"] == 99

@@ -101,12 +101,12 @@ def settle(session: dict, text: str, handled: dict) -> str:
                         persistence.messages.deactivate_message(target, live_id)
                 return reply
             from agent.context_compressor import _DB_PERSISTED_MARKER
-            if staged is None:  # a queued prompt whose accept-time write failed: write the user row now
+            if staged is not None and isinstance(staged.get("_row_id"), int):  # a compaction may have cloned it
+                live_id = persistence.messages.resolve_active_row_id(target, staged["_row_id"])
+                staged = {**staged, "_row_id": live_id} if live_id is not None else None  # archived: write it again
+            if staged is None:  # no live row for this turn (a failed accept-time write, or archived): write it now
                 staged = {"role": "user", "content": text, _DB_PERSISTED_MARKER: True,
                           "_row_id": persistence.messages.append(target, NewMessage(role="user", content=text))}
-            elif isinstance(staged.get("_row_id"), int):  # a compaction may have cloned it: carry the live id
-                staged["_row_id"] = persistence.messages.resolve_active_row_id(target, staged["_row_id"]) \
-                    or staged["_row_id"]
             entries = [staged]
             if reply:  # the row id marks it as already in history, so the next turn's adoption does not add it again
                 row = persistence.messages.append(target, NewMessage(role="assistant", content=reply))
