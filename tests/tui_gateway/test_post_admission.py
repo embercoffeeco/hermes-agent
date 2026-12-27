@@ -187,3 +187,15 @@ def test_without_persist_the_live_clone_of_the_submit_row_is_retired(turn_env, s
     store.clones[7] = 15  # another writer's compaction cloned row 7 as 15 and archived 7
     _run(monkeypatch)
     assert store.deactivated == [("session-key", 15)]
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_a_drained_viewer_envelope_is_offered_only_with_its_row_slotted(monkeypatch, replaced):
+    seen = []
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda *a, **kw: seen.append(kw.get("viewer_turn")) or True)
+    monkeypatch.setattr(server, "_replace_queued_user_row_for_turn",
+                        lambda session, envelope, is_dispatching=False: {"_row_id": 3} if replaced else None)
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda session: False)
+    session = _session(running=False, queued_prompt={"text": "235 drop", "transport": None, "_viewer_turn": True})
+    server._drain_queued_prompt("r", "sid", session)
+    assert seen == [True if replaced else None]

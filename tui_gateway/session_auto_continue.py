@@ -508,7 +508,8 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             session.pop("_submit_user_row", None)
     # The compute-host frame has no author field, so only the inline runner receives it.
     author_kwargs = {"turn_author": queued["turn_author"]} if queued.get("turn_author") else {}
-    if queued.get("_viewer_turn") is True and not use_compute_host:
+    # only with this turn's own row slotted: a failed re-place leaves the accept-time row where settle cannot reach it
+    if queued.get("_viewer_turn") is True and not use_compute_host and dispatch_row is not None:
         author_kwargs["viewer_turn"] = True
     dispatch_failed = False
     try:
