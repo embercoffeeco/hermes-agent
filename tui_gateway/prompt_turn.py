@@ -1377,6 +1377,7 @@ def _run_prompt_submit(
         )
         _emit("message.start", sid, start_fields or None)
     def run_body():
+        turn_goal_reply = goal_reply  # a local: rebinding the closure name would make it local everywhere
         # RPC-dispatcher ContextVars do not follow onto this thread: rebind the transport
         # before any tool can commission a child (delegate_task captures it as authority).
         transport_token = bind_transport(session.get("transport"))
@@ -1409,7 +1410,7 @@ def _run_prompt_submit(
                 if st.tts_queue is not None and spoken:  # voice mode speaks it like a reply
                     st.tts_queue.put(spoken)
                 status_note = None
-                goal_reply = None  # a plugin consumed the message: it answers no paused goal
+                turn_goal_reply = None  # a plugin consumed the message: it answers no paused goal
             else:
                 _invoke_agent(
                     sid, session, st, prompt, run_message, streamer, images, display_kind,
@@ -1425,7 +1426,7 @@ def _run_prompt_submit(
             _emit("message.complete", sid, payload)
             goal_followup = _goal_followup_after_turn(
                 sid, session, st.result, status, raw,
-                user_message=goal_reply)
+                user_message=turn_goal_reply)
             if status == "complete":
                 _after_complete_turn(sid, session, st, raw)
             # Goal judge + loop tick evaluation mutate persisted state AFTER message.complete: publish the

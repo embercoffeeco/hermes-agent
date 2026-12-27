@@ -30,6 +30,13 @@ class _Store:
             resolve_active_row_id=lambda key, row: self.clones.get(row, row))
 
 
+@pytest.fixture(autouse=True)
+def _no_darwin_sidecar_scan(monkeypatch):
+    """macOS only: the store's sidecar scan waits on a helper thread, which turn_env's inline Thread runs
+    synchronously, so it never returns. The scan finds nothing in a fresh test home anyway."""
+    monkeypatch.setattr("persistence.sqlite._state.darwinfds.scan_sidecar_holders", lambda *a, **k: [])
+
+
 @pytest.fixture()
 def store(monkeypatch):
     s = _Store()
@@ -109,6 +116,25 @@ def test_excluded_turns_run_the_model(turn_env, store, hook, monkeypatch, case):
     assert calls == [text] and finals and finals[0]["text"] == "model answer"
     if case in ("relayed", "hidden", "hosted", "command", "images", "moa"):
         assert hook.seen == []
+
+
+@pytest.mark.parametrize("handled", [False, True])
+def test_a_goal_reply_turn_completes_once_without_an_error_frame(turn_env, store, hook, monkeypatch, handled):
+    """``goal_reply`` reaches the turn body through a closure; rebinding it there made it a local, so an
+    unhandled turn raised UnboundLocalError at the goal follow-up and every message failed."""
+    if not handled:
+        hook.answer["value"] = None
+    frames = []
+    monkeypatch.setattr(server, "write_json", lambda frame: frames.append(frame) or True)
+    monkeypatch.setattr(server, "_start_usage_ticker", lambda *a: (threading.Event(), SimpleNamespace(join=lambda: None)))
+    agent = SimpleNamespace(session_id="session-key", clear_interrupt=lambda: None,
+                            run_conversation=lambda message, **_kw: {"final_response": "model answer", "messages": []})
+    session = _session(agent=agent, running=True)
+    session["_submit_user_row"] = {"role": "user", "content": "239 drop", "_row_id": 7}
+    server._run_prompt_submit("request", "session", session, "239 drop", viewer_turn=True, goal_reply="239 drop")
+    kinds = [(f.get("params") or {}).get("type") for f in frames]
+    assert kinds.count("message.complete") == 1
+    assert "error" not in kinds
 
 
 def test_a_failing_hook_runs_the_model(turn_env, store, monkeypatch):
