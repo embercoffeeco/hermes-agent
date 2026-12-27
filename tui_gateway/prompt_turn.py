@@ -1210,11 +1210,19 @@ def _run_prompt_submit(
                     st.receipt_committed = True
                 return
             prompt, run_message, cols, streamer = prepared
-            _invoke_agent(
-                sid, session, st, prompt, run_message, streamer, images, display_kind,
-                display_metadata, turn_author, text)
-            status_note = _absorb_turn_result(
-                sid, session, st, text, display_kind, display_metadata)
+            from tui_gateway import post_admission
+            handled = post_admission.offer(
+                session, text, display_kind=display_kind, turn_author=turn_author,
+                hosted=terminal_callback is not None, images=images)
+            if handled is not None:  # a plugin answered it: no model call, and no messages for the receipt
+                st.result = {"final_response": post_admission.settle(session, text, handled)}
+                status_note = None
+            else:
+                _invoke_agent(
+                    sid, session, st, prompt, run_message, streamer, images, display_kind,
+                    display_metadata, turn_author, text)
+                status_note = _absorb_turn_result(
+                    sid, session, st, text, display_kind, display_metadata)
             payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
             if status == "complete":
                 # Before message.complete: the desktop re-reads the sign-in offer on that event.

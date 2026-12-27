@@ -1,0 +1,97 @@
+"""``post_gateway_admission`` for a Desktop or Conduit viewer's own typed message (#129958).
+
+The gateway offers the hook to a local viewer's turn when its admitted row executes
+(``gateway/run_inbound_hooks.py``). A Desktop or Conduit chat bound to this backend never takes that
+path: ``prompt.submit`` runs the turn here. So the turn body offers it once, after the turn's scopes
+are bound and before the model runs, with the same exclusions: no producer or relayed turn (a
+``turn_author``, a typed ``display_kind``, a hosted submit), no command, no images, no finite ``-z``
+prompt, and only a chat whose stored origin is a local session. The payload names that stored origin
+and the row's gateway ``session_key``, the identity the gateway path passes, never anything a client
+sent. A handled result's reply becomes the turn's reply; the model is not called. Fail-open: any
+error runs the ordinary turn.
+
+``persist``: ``prompt.submit`` already wrote the user's row (#111868). With ``"persist": True`` that row
+stays, the reply is written after it, and both join the session's history. Without it the submit row
+is deactivated, so neither reaches the transcript or the model's history; the deactivated row keeps
+its text in the store, as the gateway path's admission record does.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+HOOK = "post_gateway_admission"
+
+
+def _origin(session: dict) -> Optional[tuple[str, dict]]:
+    """``(gateway session_key, origin)`` from this session's stored row, when its origin is local."""
+    from tui_gateway.session_workdir import _session_db
+    from tui_gateway.store_handles import _persistence_for
+    with _session_db(session) as db, _persistence_for(db) as persistence:
+        record = persistence.sessions.get(session["session_key"]) if persistence is not None else None
+    origin = dict(getattr(record, "origin", None) or {})
+    key = getattr(record, "session_key", None)
+    if not key or origin.get("platform") != "local" or not origin.get("user_id"):
+        return None
+    return key, origin
+
+
+def offer(session: dict, text: Any, *, display_kind: Optional[str], turn_author: Any,
+          hosted: bool, images: list) -> Optional[dict]:
+    """The first ``{"action": "handled"}`` result for this viewer's own message, else None."""
+    if display_kind or turn_author is not None or hosted or images:
+        return None
+    if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("/"):
+        return None
+    try:
+        from gateway.session_finite import finite_turn_required
+        from hermes_cli.lifecycle import has_hook, invoke_hook
+        if finite_turn_required() or not has_hook(HOOK) or not session.get("session_key"):
+            return None
+        found = _origin(session)
+        if found is None:
+            return None
+        key, origin = found
+        results = invoke_hook(HOOK, session_key=key, platform="local", source=origin, message_id="", text=text)
+    except Exception:
+        logger.warning("%s failed; continuing with the agent turn", HOOK, exc_info=True)
+        return None
+    for result in results or ():
+        if isinstance(result, dict) and result.get("action") == "handled":
+            logger.info("%s: a plugin handled the desktop message for session %s", HOOK, session.get("session_key"))
+            return result
+    return None
+
+
+def settle(session: dict, text: str, handled: dict) -> str:
+    """Keep or retire the submit row per ``persist``; returns the reply text (may be empty).
+    Fail-open: a failed write is logged and the reply is still shown."""
+    reply = handled.get("reply")
+    reply = reply if isinstance(reply, str) and reply.strip() else ""
+    staged = session.pop("_submit_user_row", None)
+    staged = staged if isinstance(staged, dict) and staged.get("content") == text else None
+    try:
+        from persistence.conversation.messages import NewMessage
+        from tui_gateway.session_workdir import _session_db, _submit_row_owner_key
+        from tui_gateway.store_handles import _persistence_for
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            if persistence is None:
+                return reply
+            target = _submit_row_owner_key(staged, session) if staged else session["session_key"]
+            if handled.get("persist") is not True:
+                if staged and isinstance(staged.get("_row_id"), int):
+                    persistence.messages.deactivate_message(target, staged["_row_id"])
+                return reply
+            entries = [staged or {"role": "user", "content": text}]
+            if reply:
+                persistence.messages.append(target, NewMessage(role="assistant", content=reply))
+                entries.append({"role": "assistant", "content": reply})
+        with session["history_lock"]:
+            session["history"] = list(session.get("history") or []) + entries
+            session["history_version"] = int(session.get("history_version", 0)) + 1
+    except Exception:
+        logger.warning("%s: the handled turn was not saved for %s", HOOK, session.get("session_key"), exc_info=True)
+    return reply
