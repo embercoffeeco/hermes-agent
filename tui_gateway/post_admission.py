@@ -60,7 +60,9 @@ def offer(session: dict, text: Any, *, viewer_turn: bool, display_kind: Optional
     try:
         from gateway.session_finite import finite_turn_required
         from hermes_cli.lifecycle import has_hook, invoke_hook
-        if finite_turn_required() or not has_hook(HOOK) or not session.get("session_key"):
+        # a /moa one-shot is the model's to run: its prior model is restored only after a model turn
+        if finite_turn_required() or not has_hook(HOOK) or not session.get("session_key") \
+                or "moa_one_shot_restore" in session:
             return None
         found = _origin(session)
         if found is None:
@@ -102,6 +104,9 @@ def settle(session: dict, text: str, handled: dict) -> str:
             if staged is None:  # a queued prompt whose accept-time write failed: write the user row now
                 staged = {"role": "user", "content": text, _DB_PERSISTED_MARKER: True,
                           "_row_id": persistence.messages.append(target, NewMessage(role="user", content=text))}
+            elif isinstance(staged.get("_row_id"), int):  # a compaction may have cloned it: carry the live id
+                staged["_row_id"] = persistence.messages.resolve_active_row_id(target, staged["_row_id"]) \
+                    or staged["_row_id"]
             entries = [staged]
             if reply:  # the row id marks it as already in history, so the next turn's adoption does not add it again
                 row = persistence.messages.append(target, NewMessage(role="assistant", content=reply))

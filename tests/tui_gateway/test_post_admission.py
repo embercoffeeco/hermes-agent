@@ -48,7 +48,7 @@ def hook(monkeypatch):
     return SimpleNamespace(seen=seen, answer=answer)
 
 
-def _run(monkeypatch, text="239 drop", viewer_turn=True, staged=True, **kwargs):
+def _run(monkeypatch, text="239 drop", viewer_turn=True, staged=True, extra=None, **kwargs):
     frames, calls = [], []
     monkeypatch.setattr(server, "write_json", lambda frame: frames.append(frame) or True)
     monkeypatch.setattr(server, "_start_usage_ticker", lambda *a: (threading.Event(), SimpleNamespace(join=lambda: None)))
@@ -57,7 +57,7 @@ def _run(monkeypatch, text="239 drop", viewer_turn=True, staged=True, **kwargs):
         calls.append(message)
         return {"final_response": "model answer", "messages": []}
     agent = SimpleNamespace(session_id="session-key", clear_interrupt=lambda: None, run_conversation=model)
-    session = _session(agent=agent, running=True)
+    session = _session(agent=agent, running=True, **(extra or {}))
     if staged:
         session["_submit_user_row"] = {"role": "user", "content": text, "_row_id": 7}
     server._run_prompt_submit("request", "session", session, text, viewer_turn=viewer_turn, **kwargs)
@@ -84,7 +84,7 @@ def test_without_persist_the_submit_row_is_retired_and_history_is_untouched(turn
     assert store.deactivated == [("session-key", 7)] and store.appended == [] and session["history"] == []
 
 
-@pytest.mark.parametrize("case", ["relayed", "hidden", "hosted", "command", "images", "not_local", "unhandled"])
+@pytest.mark.parametrize("case", ["relayed", "hidden", "hosted", "command", "images", "not_local", "unhandled", "moa"])
 def test_excluded_turns_run_the_model(turn_env, store, hook, monkeypatch, case):
     kwargs, text = {}, "239 drop"
     if case == "relayed":
@@ -102,10 +102,12 @@ def test_excluded_turns_run_the_model(turn_env, store, hook, monkeypatch, case):
         store.origin = {**ORIGIN, "platform": "telegram"}
     elif case == "unhandled":
         hook.answer["value"] = None
+    elif case == "moa":
+        kwargs["extra"] = {"moa_one_shot_restore": {}}
     monkeypatch.setattr(server, "_route_turn_images", lambda agent, prompt, images: prompt)
     _, calls, finals = _run(monkeypatch, text, **kwargs)
     assert calls == [text] and finals and finals[0]["text"] == "model answer"
-    if case in ("relayed", "hidden", "hosted", "command", "images"):
+    if case in ("relayed", "hidden", "hosted", "command", "images", "moa"):
         assert hook.seen == []
 
 
@@ -208,3 +210,9 @@ def test_a_bot_chat_silence_marker_is_never_spoken(turn_env, store, hook, monkey
     monkeypatch.setattr(server, "_is_bot_mode_session", lambda session: True)
     _run(monkeypatch)
     assert spoken == [None]  # only the end-of-text sentinel
+
+
+def test_a_persisted_turn_carries_the_live_clone_id(turn_env, store, hook, monkeypatch):
+    store.clones[7] = 15
+    session, _, _ = _run(monkeypatch)
+    assert session["history"][0]["_row_id"] == 15
