@@ -15,6 +15,10 @@ Image-too-large / HTTP 413 recovery (reached through the agent's
 - ``record_shrunk_image_replacements`` / ``apply_cached_image_shrinks``: route-scoped reuse of
   shrunk bytes across tool-loop iterations without mutating canonical history.
 
+Memory-pressure 503 recovery:
+- ``refuse_newest_image`` / ``replace_refused_images``: a picture the model server had no memory for
+  goes out as a text placeholder for the rest of the turn.
+
 Also re-exports the per-image token cost (``agent.compaction.context_accounting``), priced by the provider.
 """
 
@@ -69,6 +73,7 @@ _IMAGE_SUFFIX_BY_MIME: dict[str, str] = {
     "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/jpeg": ".jpg", "image/jpg": ".jpg",
     "image/bmp": ".bmp",
 }
+_REFUSED_IMAGE_PLACEHOLDER = "[picture not shown: the model server was short on memory]"
 _URL_IMAGE_PART_TYPES = frozenset({"image_url", "input_image"})
 
 _RouteKey = tuple[str, str, str]
@@ -604,6 +609,60 @@ def shrink_and_cache_image_parts(agent: Any, api_messages: list[Any], **shrink_k
         collect_image_url_replacements(before_urls, api_messages),
         active_urls=before_urls.values(),
     )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Memory-pressure recovery: pictures the model server refused
+# ---------------------------------------------------------------------------
+
+
+def _refused_images(agent: Any) -> set[tuple[Any, str]]:
+    """``(tool_call_id, digest)`` of each picture refused this turn. A new turn or route starts clean, and
+    a repeated look has its own call id, so a refusal never outlives the shortage that caused it."""
+    scope = (getattr(agent, "_current_turn_id", None), _route_cache_key(agent))
+    held = getattr(agent, "_memory_refused_images", None)
+    if held is None or held[0] != scope:
+        held = agent._memory_refused_images = (scope, set())
+    return held[1]
+
+
+def _refusal_key(msg: dict[str, Any], part: dict[str, Any]) -> tuple[Any, str]:
+    return msg.get("tool_call_id"), _url_digest(_image_payload({"content": [part]})[0])
+
+
+def replace_refused_images(agent: Any, api_messages: list[Any]) -> None:
+    """Swap refused pictures for a text placeholder in one outgoing request; history keeps them."""
+    if getattr(agent, "_memory_refused_images", None) is None:
+        return
+    refused = _refused_images(agent)
+    for i, msg in enumerate(api_messages if refused else ()):
+        if not isinstance(msg, dict) or not _content_has_images(msg.get("content")):
+            continue
+        parts = [
+            {"type": "text", "text": _REFUSED_IMAGE_PLACEHOLDER}
+            if _is_image_part(p) and _refusal_key(msg, p) in refused else p
+            for p in msg["content"]
+        ]
+        if parts != msg["content"]:
+            api_messages[i] = _rewritten(msg, parts)
+
+
+def refuse_newest_image(agent: Any, api_messages: list[Any]) -> bool:
+    """Mark the newest message still carrying pictures as refused; False when the request has none left."""
+    msg = next((m for m in reversed(api_messages) if isinstance(m, dict) and _content_has_images(m.get("content"))), None)
+    # A non-vision model's pictures were already described as text, so the request that failed had none.
+    if msg is None or not agent._model_supports_vision():
+        return False
+    _refused_images(agent).update(_refusal_key(msg, p) for p in msg["content"] if _is_image_part(p))
+    replace_refused_images(agent, api_messages)
+    # The model never saw it: the same capture or attachment must be loadable again.
+    if msg.get("role") == "tool":
+        from agent.vision_message_prep import _reset_computer_use_dedup
+        _reset_computer_use_dedup(agent)
+    else:
+        from tools.vision_tools_history_budget import forget_compacted_attachments
+        forget_compacted_attachments(api_messages)
     return True
 
 

@@ -16,7 +16,9 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
-from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
+from agent.error_classifier import (
+    RETRYABLE_CLIENT_REASONS, FailoverReason, _error_payload, _extract_error_body, classify_api_error,
+)
 from agent.route_verdicts import count_failed_route_attempt, route_visit
 from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
@@ -208,6 +210,12 @@ def handle_api_error(
     if _ce.action != "fallthrough":
         return _verdict(_ce.action, _ce.result)
 
+    # The quick retry failed too and no fallback took over: go on without the newest picture. The
+    # retry it replaces is given back, so a text-only request keeps its ordinary retry budget.
+    if retry_count >= min(2, max_retries) and _drop_picture_refused_for_memory(agent, api_error, status_code, api_messages):
+        retry_count -= 1
+        return _verdict("continue")
+
     _ov = recover_from_overflow(
         agent, api_error, classified, _retry, status_code=status_code, error_msg=error_msg,
         wrapped_output_cap_budget=_wrapped_output_cap_budget, messages=messages,
@@ -243,6 +251,20 @@ def handle_api_error(
     retry_count = _ue.retry_count
     compression_attempts = _ue.compression_attempts
     return _verdict(_ue.action, _ue.result)
+
+
+def _drop_picture_refused_for_memory(agent: Any, api_error: Any, status_code: Any, api_messages: Any) -> bool:
+    """A server short on memory answers 503 ``memory_pressure`` to requests with a picture while it still
+    serves text: resending the picture only repeats the refusal until the run dies."""
+    if status_code != 503 or _error_payload(_extract_error_body(api_error)).get("type") != "memory_pressure":
+        return False
+    from agent.compaction.media import refuse_newest_image
+
+    if not refuse_newest_image(agent, api_messages or []):
+        return False
+    logger.warning("%sModel server is short on memory — replaced the newest picture with a text note and retrying. %s",
+                   agent.log_prefix, agent._client_log_context())
+    return True
 
 
 def _is_local_validation_error(api_error: Any) -> bool:
