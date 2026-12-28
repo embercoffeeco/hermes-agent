@@ -1,5 +1,6 @@
 """A model server short on memory answers 503 ``memory_pressure`` to requests that carry a picture and
-still serves text. The turn must go on without the picture instead of resending it until the run dies.
+still serves text. Waiting gets most pictures through, so the turn waits a few recovery cycles first, then
+goes on without the picture instead of resending it until the run dies.
 Real ``AIAgent`` against a loopback provider that refuses by what the request carries."""
 
 import base64
@@ -30,11 +31,13 @@ def _png(path, color):
     return str(path)
 
 
-def _run(tmp_path, monkeypatch, refuse, steps, *, message="hello", vision=True, cycles=0, max_retries=3):
-    """Run one turn. ``refuse(body, n)`` answers the n-th request or returns None to serve the next step."""
+def _run(tmp_path, monkeypatch, refuse, steps, *, message="hello", vision=True, cycles=0, max_retries=3, waits=None,
+         fallback=None):
+    """Run one turn. ``refuse(body, n)`` answers the n-th request or returns None to serve the next step.
+    ``waits`` collects the recovery waits, which take no time here."""
     from run_agent import AIAgent
 
-    steps, seen = list(steps), []
+    steps, seen, waits = list(steps), [], [] if waits is None else waits
 
     def respond(record):
         seen.append(record["body"])
@@ -48,9 +51,12 @@ def _run(tmp_path, monkeypatch, refuse, steps, *, message="hello", vision=True, 
         ).replace("  context_length:", f"  supports_vision: {str(vision).lower()}\n  context_length:"))
         monkeypatch.setenv("HERMES_HOME", str(home))
         agent = AIAgent(model="fake-model", provider="custom", base_url=srv.base_url, api_key="fake-key",
-                        quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=["vision"])
+                        quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=["vision"],
+                        fallback_model=fallback and {"provider": "custom", "base_url": srv.base_url,
+                                                     "api_key": "fake-key", "model": fallback})
         with (patch("agent.retry_utils.jittered_backoff", return_value=0.0),
-              patch("agent.turn_recovery_autorecover.ladder_wait_seconds", return_value=0.0)):
+              patch("agent.turn_recovery_autorecover.ladder_wait_seconds",
+                    side_effect=lambda cycle, _e: waits.append(cycle) or 0.0)):
             result = agent.run_conversation(message)
     return result, seen
 
@@ -114,6 +120,59 @@ def test_picture_accepted_on_the_quick_retry_is_kept(tmp_path, monkeypatch):
     assert _pictures(seen[-1]) == 1 and PLACEHOLDER not in json.dumps(seen[-1])
 
 
+@pytest.mark.parametrize("needed", [2, 3])
+def test_picture_accepted_after_the_recovery_waits_is_kept(tmp_path, monkeypatch, needed):
+    """Refused 6 or 9 times, then accepted: 25 of the 36 recorded refusals that ended well."""
+    waits = []
+    result, seen = _run(tmp_path, monkeypatch, lambda body, _n: _refusal() if _pictures(body) and len(waits) < needed else None,
+                        [_look(_png(tmp_path / "a.png", "red")), Text("red")], cycles=5, waits=waits)
+
+    assert result["final_response"] == "red" and waits == list(range(1, needed + 1))
+    assert _pictures(seen[-1]) == 1 and PLACEHOLDER not in json.dumps(seen)
+
+
+@pytest.mark.parametrize("cycles,expected", [(5, [1, 2, 3]), (2, [1, 2])])
+def test_only_the_first_refused_picture_of_a_turn_waits(tmp_path, monkeypatch, cycles, expected):
+    waits, a, b = [], _png(tmp_path / "a.png", "red"), _png(tmp_path / "b.png", "blue")
+    result, seen = _run(tmp_path, monkeypatch, _refuse_pictures, [_look(a), _look(b), Text("I did not look")],
+                        cycles=cycles, waits=waits)
+
+    assert result["final_response"] == "I did not look" and not result.get("failed")
+    assert waits == expected
+    assert json.dumps(seen[-1]).count(PLACEHOLDER) == 2
+
+
+@pytest.mark.parametrize("refused_at", ["charge", "recheck"])
+def test_spent_outage_budget_drops_the_picture_instead_of_ending_the_turn(tmp_path, monkeypatch, refused_at):
+    """The chat's durable budget can refuse a wait before it starts, or its retry after the wait."""
+    from agent import provider_outage_budget as budget
+
+    now = budget._now()
+    record = budget.OutageRecord(first_outage_at=now, deadline_at=now + 60, total_attempts=5, remaining_attempts=4)
+    route = budget.OutageRoute("s", "custom", "http://p/v1", "m")
+    spent = budget.OutageCharge("expired", record, route)
+    allowed = budget.OutageCharge("allowed", record, route)
+    monkeypatch.setattr(budget, "charge_for_agent", lambda *_a: spent if refused_at == "charge" else allowed)
+    monkeypatch.setattr(budget, "recheck_for_agent", lambda *_a: spent)
+    waits = []
+    result, seen = _run(tmp_path, monkeypatch, _refuse_pictures,
+                        [_look(_png(tmp_path / "a.png", "red")), Text("I did not look")], cycles=5, waits=waits)
+
+    assert result["final_response"] == "I did not look" and len(waits) == (refused_at == "recheck")
+    assert PLACEHOLDER in json.dumps(seen[-1])
+
+
+def test_fallback_model_gets_the_picture_before_it_is_dropped(tmp_path, monkeypatch):
+    waits = []
+    result, seen = _run(tmp_path, monkeypatch,
+                        lambda body, _n: _refusal() if _pictures(body) and body["model"] == "fake-model" else None,
+                        [_look(_png(tmp_path / "a.png", "red")), Text("red")], cycles=5, waits=waits, fallback="backup")
+
+    assert result["final_response"] == "red" and waits == []
+    assert seen[-1]["model"] == "backup" and _pictures(seen[-1]) == 1
+    assert PLACEHOLDER not in json.dumps(seen)
+
+
 def _attachment(tmp_path):
     with open(_png(tmp_path / "a.png", "red"), "rb") as fh:
         url = "data:image/png;base64," + base64.b64encode(fh.read()).decode()
@@ -161,9 +220,11 @@ def test_refusal_ends_with_the_turn_and_the_route():
 @pytest.mark.parametrize("kind,with_picture", [("memory_pressure", False), ("server_error", True)])
 def test_other_503s_keep_the_ordinary_retries(tmp_path, monkeypatch, kind, with_picture):
     steps = [_look(_png(tmp_path / "a.png", "red"))] if with_picture else []
+    waits = []
     result, seen = _run(tmp_path, monkeypatch, lambda _b, n: _refusal(kind) if n > len(steps) or not with_picture else None,
-                        steps, cycles=1)
+                        steps, cycles=5, waits=waits)
 
-    assert result["failed"]
+    assert result["failed"] and waits == [1, 2, 3, 4, 5]
+    assert len(seen) - len(steps) == 19  # 3 attempts, 3 more after each of 5 waits, one non-streaming probe
     assert PLACEHOLDER not in json.dumps(seen)
     assert all(_pictures(body) == with_picture for body in seen[int(with_picture):])

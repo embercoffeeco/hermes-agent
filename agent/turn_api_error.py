@@ -210,12 +210,6 @@ def handle_api_error(
     if _ce.action != "fallthrough":
         return _verdict(_ce.action, _ce.result)
 
-    # The quick retry failed too and no fallback took over: go on without the newest picture. The
-    # retry it replaces is given back, so a text-only request keeps its ordinary retry budget.
-    if retry_count >= min(2, max_retries) and _drop_picture_refused_for_memory(agent, api_error, status_code, api_messages):
-        retry_count -= 1
-        return _verdict("continue")
-
     _ov = recover_from_overflow(
         agent, api_error, classified, _retry, status_code=status_code, error_msg=error_msg,
         wrapped_output_cap_budget=_wrapped_output_cap_budget, messages=messages,
@@ -253,13 +247,25 @@ def handle_api_error(
     return _verdict(_ue.action, _ue.result)
 
 
-def _drop_picture_refused_for_memory(agent: Any, api_error: Any, status_code: Any, api_messages: Any) -> bool:
-    """A server short on memory answers 503 ``memory_pressure`` to requests with a picture while it still
-    serves text: resending the picture only repeats the refusal until the run dies."""
+# Of 36 picture refusals that ended well (Dec 22 to 28), 34 were over within 3 recovery waits.
+_PICTURE_WAIT_CYCLES = 3
+
+
+def _drop_picture_refused_for_memory(
+    agent: Any, api_error: Any, status_code: Any, api_messages: Any, _retry: Any = None,
+) -> bool:
+    """Go on without the newest picture when a server short on memory (503 ``memory_pressure``) keeps refusing
+    it. Waiting gets most pictures through, so the first one refused in a turn gets up to
+    ``_PICTURE_WAIT_CYCLES`` recovery waits, counted on ``_retry`` (None: no wait is left). Once one was dropped,
+    later ones get only the ordinary retries: a turn that looks at dozens of pictures must not wait minutes for each."""
     if status_code != 503 or _error_payload(_extract_error_body(api_error)).get("type") != "memory_pressure":
         return False
-    from agent.compaction.media import refuse_newest_image
+    from agent.compaction.media import _refused_images, refuse_newest_image
+    from agent.turn_recovery_autorecover import auto_recovery_cycles
 
+    needed = 0 if _retry is None or _refused_images(agent) else min(_PICTURE_WAIT_CYCLES, auto_recovery_cycles(agent))
+    if needed and _retry.auto_recovery_cycles_used < needed:
+        return False
     if not refuse_newest_image(agent, api_messages or []):
         return False
     logger.warning("%sModel server is short on memory — replaced the newest picture with a text note and retrying. %s",
@@ -462,7 +468,11 @@ def settle_unrecovered_error(
             return _verdict("continue")
         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).
+        # A picture refused for memory leaves the request after a few of those waits.
         from agent.turn_recovery_autorecover import auto_recover_after_exhaustion
+        if _drop_picture_refused_for_memory(agent, api_error, status_code, api_messages, _retry):
+            retry_count = 0
+            return _verdict("continue")
         _ladder = auto_recover_after_exhaustion(
             agent, api_error, classified, _retry, messages=messages,
             conversation_history=conversation_history, api_call_count=api_call_count,
@@ -471,6 +481,10 @@ def settle_unrecovered_error(
             if _ladder["action"] == "continue":
                 retry_count = 0
             return _verdict(_ladder["action"], _ladder.get("result"))
+        # No wait left to give (the chat's outage budget is spent): drop the picture now, before the turn ends.
+        if _drop_picture_refused_for_memory(agent, api_error, status_code, api_messages):
+            retry_count = 0
+            return _verdict("continue")
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
         return _verdict("return", max_retries_exhausted_result(
             agent, api_error, classified, attempts=attempts_made, is_rate_limited=is_rate_limited,
