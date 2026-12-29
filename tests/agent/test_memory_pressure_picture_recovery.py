@@ -198,7 +198,7 @@ def test_refusal_ends_with_the_turn_and_the_route():
     from agent.compaction.media import refuse_newest_image, replace_refused_images
 
     agent = SimpleNamespace(provider="custom", base_url="http://a/v1", model="m", session_id="", _current_turn_id="t1",
-                            _model_supports_vision=lambda: True)
+                            _memory_refused_images=None, _model_supports_vision=lambda: True)
 
     def request():
         return [{"role": "tool", "tool_call_id": "c1", "content": [

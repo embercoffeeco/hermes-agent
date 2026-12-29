@@ -59,6 +59,7 @@ def _make_agent():
     agent.model = "test-model"
     agent._no_list_tool_content_models = set()
     agent._image_rejecting_models = set()
+    agent._memory_refused_images = None
     agent._vprint = lambda *a, **kw: None
     agent.log_prefix = ""
     return agent

@@ -620,8 +620,8 @@ def shrink_and_cache_image_parts(agent: Any, api_messages: list[Any], **shrink_k
 def _refused_images(agent: Any) -> set[tuple[Any, str]]:
     """``(tool_call_id, digest)`` of each picture refused this turn. A new turn or route starts clean, and
     a repeated look has its own call id, so a refusal never outlives the shortage that caused it."""
-    scope = (getattr(agent, "_current_turn_id", None), _route_cache_key(agent))
-    held = getattr(agent, "_memory_refused_images", None)
+    scope = (agent._current_turn_id, _route_cache_key(agent))
+    held = agent._memory_refused_images
     if held is None or held[0] != scope:
         held = agent._memory_refused_images = (scope, set())
     return held[1]
@@ -633,7 +633,7 @@ def _refusal_key(msg: dict[str, Any], part: dict[str, Any]) -> tuple[Any, str]:
 
 def replace_refused_images(agent: Any, api_messages: list[Any]) -> None:
     """Swap refused pictures for a text placeholder in one outgoing request; history keeps them."""
-    if getattr(agent, "_memory_refused_images", None) is None:
+    if agent._memory_refused_images is None:
         return
     refused = _refused_images(agent)
     for i, msg in enumerate(api_messages if refused else ()):
