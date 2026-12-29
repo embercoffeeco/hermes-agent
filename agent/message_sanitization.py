@@ -469,6 +469,9 @@ def strip_images_for_rejecting_model(agent: Any, api_messages: Any) -> bool:
     past it. History is never touched. Keyed on each rejecting (provider, model), so a model
     that accepts images gets them again.
     """
+    from agent.compaction.media import replace_refused_images
+
+    replace_refused_images(agent, api_messages)  # pictures refused for memory this turn, any model
     if _provider_model_key(agent) not in agent._image_rejecting_models:
         return False
     return strip_request_images(agent, api_messages)

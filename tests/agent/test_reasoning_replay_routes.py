@@ -84,7 +84,7 @@ class _Rejection(Exception):
 def _agent(model, db=None):
     return SimpleNamespace(
         provider="nous", model=model, base_url="https://inference-api.nousresearch.com/v1",
-        api_mode="chat_completions", _force_ascii_payload=False, _image_rejecting_models=set(),
+        api_mode="chat_completions", _force_ascii_payload=False, _image_rejecting_models=set(), _memory_refused_images=None,
         log_prefix="", _vprint=lambda *a, **k: None, session_id="s1" if db else None, _session_db=db,
         persistence=db,
     )

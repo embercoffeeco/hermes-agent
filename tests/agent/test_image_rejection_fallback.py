@@ -211,7 +211,7 @@ class TestRejectionNeverReachesPersistedHistory:
 
         return SimpleNamespace(
             provider=provider, model=model, _force_ascii_payload=False,
-            _image_rejecting_models=set(), _db_flush_scan_prefix=7, log_prefix="",
+            _image_rejecting_models=set(), _memory_refused_images=None, _db_flush_scan_prefix=7, log_prefix="",
             _vprint=lambda *a, **k: None,
         )
 
