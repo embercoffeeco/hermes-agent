@@ -2070,9 +2070,8 @@ def init_agent(
     agent.request_overrides = dict(request_overrides or {})
     agent.prefill_messages = prefill_messages or []  # Prefilled conversation turns
     agent._force_ascii_payload = False
-    # Routes that rejected image content / named reasoning keys; build_api_request strips those from wire copies only.
-    agent._image_rejecting_models = set()
-    agent._memory_refused_images = None  # this turn's pictures refused for memory (agent.compaction.media)
+    # Rejected image routes and reasoning keys, and pictures refused for memory; stripped from wire copies only.
+    agent._image_rejecting_models, agent._memory_refused_images = set(), None
     agent._reasoning_rejecting_routes = {}  # (provider, host, model) -> rejected reasoning keys
     # Models whose Anthropic organization answered a fast request with a fast-mode limit of 0;
     # agent.fast_mode stops sending ``speed`` to them for the rest of the session.
